@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 bytes = "1.12.2"
+cel-interpreter = "0.10"
 clap = { version = "4.6.10", features = ["derive"] }
 http-body = "1"
 http-body-util = "0.1.5"
