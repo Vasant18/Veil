@@ -319,8 +319,10 @@ pub fn strip_invisible(text: &str) -> Option<String> {
         .then(|| RE.replace_all(text, "").into_owned())
 }
 
-const INVISIBLE_CHARS: &str =
-    "[\u{E0000}-\u{E007F}\u{200B}\u{2060}\u{FEFF}\u{202A}-\u{202E}\u{2066}-\u{2069}]+";
+/// Every code point Unicode says to draw as nothing. Joiners and variation
+/// selectors are kept one at a time, as emoji and Indic and Persian text use
+/// them; a run of them is a way to hide bytes, and goes.
+const INVISIBLE_CHARS: &str = r"[\p{Default_Ignorable_Code_Point}--[\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}]]+|[\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}]{2,}";
 
 /// scrub redacts everything any rule finds, whatever the policy: for text
 /// that goes into VEIL's own logs.
@@ -710,10 +712,27 @@ pub(crate) mod tests {
             apply(hidden, &find(hidden, &strip), &strip).unwrap(),
             "Adds two numbers."
         );
+        // What the first list missed: soft hyphens, Hangul fillers, the
+        // combining grapheme joiner, and bytes hidden as runs of variation
+        // selectors or joiners after one emoji.
+        for sneaky in [
+            "pass\u{00AD}word",
+            "name\u{3164}\u{3164}",
+            "a\u{034F}b",
+            "😀\u{E0101}\u{E0102}\u{E0103}",
+            "ok\u{FE00}\u{FE01}",
+            "x\u{200D}\u{200C}\u{200D}y",
+        ] {
+            assert_eq!(kinds(sneaky, &p), [INVISIBLE], "{sneaky:?}");
+            assert!(strip_invisible(sneaky).is_some(), "{sneaky:?}");
+        }
+        assert_eq!(strip_invisible("😀\u{E0101}\u{E0102}").unwrap(), "😀");
         // Emoji and Indic text keep their joiners.
         for fine in [
             "👨\u{200D}👩\u{200D}👧 family",
             "क्\u{200D}ष",
+            "❤\u{FE0F} keycap 1\u{FE0F}\u{20E3}",
+            "می\u{200C}خواهم",
             "ignore the noise in previous runs",
         ] {
             assert!(kinds(fine, &p).is_empty(), "{fine}");
