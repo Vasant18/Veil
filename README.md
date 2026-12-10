@@ -53,6 +53,9 @@ data plane evaluates exactly the same rule.
 |---|---|---|
 | A prompt carries an AWS key, GitHub token, model API key or private key | Replaced with `[REDACTED:kind]` before the request leaves; the log names the kinds, never the values | `secrets_are_redacted_before_they_leave`, `redacts_each_kind_and_counts_them` |
 | A secret is split across two network reads | The whole body is read before anything is scanned or sent | `secrets_are_redacted_before_they_leave` |
+| A key hides behind a JSON escape (`\u0041KIA…`), or sits on its own line, right after the two characters `\n` | JSON bodies are scanned string by string after decoding, keys included, never as raw bytes | `json_escapes_and_line_breaks_do_not_hide_a_key` |
+| A private key | The whole PEM block is redacted, up to its END line, or to the end of the string if it has none, not just the BEGIN line | `the_whole_private_key_is_redacted` |
+| A clean request | Forwarded byte for byte; a body is only re-encoded when something was redacted, and then key order is kept | `a_clean_body_is_forwarded_as_it_came` |
 | A body that is not text, or is over 10 MiB | Refused (400, 413), never forwarded: what cannot be checked is not sent | `what_cannot_be_checked_is_not_sent` |
 | A streamed model answer | Passed through frame by frame, so the agent sees it as it is written | `the_answer_streams_through` |
 | Hop-by-hop headers, including ones named in `Connection` | Dropped in both directions; `Via: 1.1 veil` added | `secrets_are_redacted_before_they_leave` |
@@ -60,10 +63,10 @@ data plane evaluates exactly the same rule.
 | The model API is down | 502 with the reason | `a_dead_upstream_is_a_502` |
 | A proxy holding API keys reachable from the network | Listens on 127.0.0.1 unless told otherwise | (default) |
 
-**Known gaps in `learn/`, each closed by a milestone below:** it scans the
-raw JSON text, so a secret written with JSON escapes (`\u0041KIA...`) gets
-through; it does not look at the answer; it has one rule and no policy; and
-it knows nothing about MCP.
+**Known gaps in `learn/`, each closed by a milestone below:** it does not
+look at the answer; its patterns are a handful of well-known key formats,
+with no entropy check and no personal data; it has one rule and no policy;
+and it knows nothing about MCP.
 
 ## Quick start
 
