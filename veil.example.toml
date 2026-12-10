@@ -16,6 +16,11 @@ requests_per_minute = 60
 tokens_per_minute = 200000
 tokens_per_day = 5000000
 
+# The prompt-injection classifier (build with --features ml; see the README):
+# [classifier]
+# model = "models/prompt-injection-v2"
+# threshold = 0.99
+
 [mcp]                       # for `veil mcp wrap` and format = "mcp" routes
 on_change = "block"         # a tool whose description changed waits for `veil mcp approve`
 on_new = "allow"            # pin new tools on first sight; "block" to approve each one

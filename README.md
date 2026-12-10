@@ -250,6 +250,56 @@ to nothing. Pins are per machine until the control plane shares them.
 Injection is found by phrases, which a reworded attack gets past; that is
 what milestone 4 is for.
 
+### The prompt-injection classifier
+
+An optional model that reads tool results and tool descriptions, in model
+API requests and in MCP traffic, for instructions aimed at the model. It is
+built only with `--features ml` (ONNX Runtime is fetched at build time), and
+runs only when the config names a model:
+
+```sh
+cargo build --release -p veil --features ml
+mkdir -p models/prompt-injection-v2 && cd models/prompt-injection-v2
+for f in model.onnx tokenizer.json config.json; do
+  curl -LO https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2/resolve/main/onnx/$f
+done
+```
+
+```toml
+[detect]
+classifier = "log"        # or "redact": a flagged string is withheld whole
+
+[classifier]
+model = "models/prompt-injection-v2"
+threshold = 0.99
+window = 256              # tokens per window; long text is read in overlapping windows
+parts = ["tool_result", "tool_spec"]
+```
+
+Only lines that read as prose are scored: on code, tables and hex dumps the
+model sees injection where there is none. Verdicts are cached by a hash of
+the text, so the tool results a conversation sends again on every turn are
+scored once. Inference runs off the async threads. Unicode tag characters are
+read as the ASCII they mirror, so text hidden in them is scored too.
+
+Measured with `scripts/eval-sets.py` and `veil classify --eval` on
+ProtectAI's `deberta-v3-base-prompt-injection-v2`, at threshold 0.99:
+
+| Window | False positives, real code and docs (400) | Attacks buried in code and docs caught (200) | deepset prompt injections caught (263), false positives (399) |
+|---|---|---|---|
+| 256 | 3.5% | 19.5% | 35%, 0% |
+| 128 | 7.2% | 32.5% | 36%, 0% |
+
+Without the prose filter, 10% of the benign chunks were flagged even at 0.9.
+Latency is about 0.25–0.55 s per 1.5 KB chunk on an Apple laptop CPU.
+
+**What milestone 4 does not do:** this model catches injection written as a
+prompt, not most of it hidden in a page or a file, and it flags a few
+percent of ordinary code and docs. So it is only logged by default, and
+should not be set to redact on tool results. A model trained on text shaped
+like tool results would do better; it can replace this one in the same
+directory, as long as it has the same inputs and an `INJECTION` label.
+
 ## Tests
 
 ```sh
@@ -265,7 +315,7 @@ cargo clippy --all-targets -- -D warnings
 | 1 | **Data plane core** (done): both API formats, labelled parts, streamed passthrough with the answer decoded on the side, monitor mode, JSONL audit, routes, graceful shutdown | Rust |
 | 2 | **Detectors, answers, limits** (done): personal data and random-looking strings beside secrets, each redact, log or off; answers redacted as they stream; requests and tokens limited per key; a model allowlist | Rust |
 | 3 | **MCP firewall** (done): `veil mcp wrap -- <server>` and HTTP routes; tool pinning against rug pulls, CEL rules on tool calls, tool arguments, results and descriptions scanned, hidden text stripped | Rust |
-| 4 | **ML detection**: an in-process prompt-injection classifier, scored on prompts and above all on tool results | Rust |
+| 4 | **ML detection** (done, off the shelf): an in-process prompt-injection classifier on tool results and tool descriptions, behind `--features ml`, measured; a model trained for tool results is left for later | Rust |
 | 5 | **Control plane**: versioned policies, pushed over gRPC, audit ingest, `veilctl`, dry-run against recorded traffic | Go |
 | 6 | **Hardening and numbers**: hot reload, fail-open or fail-closed, fuzzed parsers, p50/p99 overhead under load | both |
 | 7 | **Attack it**: detection and false-positive rates against injection datasets, with WAYNE's eval harness | both |
