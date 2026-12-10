@@ -112,13 +112,13 @@ impl Summary {
 /// How the copy of the answer is decoded.
 enum Decoder {
     Events {
-        format: Format,
+        format: Option<Format>,
         line: Vec<u8>,
         data: String,
         broken: bool,
     },
     Json {
-        format: Format,
+        format: Option<Format>,
         buf: Vec<u8>,
     },
     Nothing,
@@ -136,18 +136,22 @@ impl Watcher {
     /// unknown format, or of another type, are only counted.
     pub fn new(format: Option<Format>, content_type: Option<&str>, policy: Policy) -> Self {
         let ct = content_type.unwrap_or("");
-        let decoder = match format {
-            Some(format) if ct.starts_with("text/event-stream") => Decoder::Events {
+        // An answer in no known format is still read for its usage, so it
+        // counts against token budgets.
+        let decoder = if ct.starts_with("text/event-stream") {
+            Decoder::Events {
                 format,
                 line: Vec::new(),
                 data: String::new(),
                 broken: false,
-            },
-            Some(format) if ct.contains("json") => Decoder::Json {
+            }
+        } else if ct.contains("json") {
+            Decoder::Json {
                 format,
                 buf: Vec::new(),
-            },
-            _ => Decoder::Nothing,
+            }
+        } else {
+            Decoder::Nothing
         };
         Watcher {
             decoder,
@@ -252,11 +256,15 @@ fn s(v: &Value, key: &str) -> Option<String> {
 }
 
 /// event decodes one server-sent event.
-fn event(format: Format, data: &str, sum: &mut Summary) {
+fn event(format: Option<Format>, data: &str, sum: &mut Summary) {
     if data == "[DONE]" {
         return;
     }
     let Ok(v) = serde_json::from_str::<Value>(data) else {
+        return;
+    };
+    let Some(format) = format else {
+        any_usage(&v, sum);
         return;
     };
     match format {
@@ -324,8 +332,12 @@ fn event(format: Format, data: &str, sum: &mut Summary) {
 }
 
 /// reply decodes a whole, non-streamed answer.
-fn reply(format: Format, v: &Value, sum: &mut Summary) {
+fn reply(format: Option<Format>, v: &Value, sum: &mut Summary) {
     sum.model = s(v, "model");
+    let Some(format) = format else {
+        any_usage(v, sum);
+        return;
+    };
     match format {
         Format::Anthropic => {
             sum.stop_reason = s(v, "stop_reason");
@@ -360,6 +372,18 @@ fn reply(format: Format, v: &Value, sum: &mut Summary) {
     }
     if let Some(e) = v.get("error") {
         sum.error = s(e, "message").or(Some(e.to_string()));
+    }
+}
+
+/// any_usage reads a usage object in either naming, wherever an API in no
+/// known format tends to put it.
+fn any_usage(v: &Value, sum: &mut Summary) {
+    for u in [&v["usage"], &v["message"]["usage"], &v["response"]["usage"]] {
+        if u.get("prompt_tokens").is_some() {
+            openai_usage(u, sum);
+        } else if u.is_object() {
+            anthropic_usage(u, sum);
+        }
     }
 }
 

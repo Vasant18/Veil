@@ -64,6 +64,11 @@ pub struct Inspection {
     pub model: Option<String>,
     pub stream: bool,
     pub tools_offered: usize,
+    /// The most output tokens the request asks for, if it says.
+    pub max_tokens: Option<u64>,
+    /// Every "model" value anywhere in the body, redacted: a batch names
+    /// one per request inside it.
+    pub models: Vec<String>,
     pub findings: Vec<Found>,
     /// What enforce mode sends, with every finding redacted. For JSON it is
     /// always the scanned tree, re-encoded, never the original bytes: a
@@ -120,6 +125,9 @@ pub fn inspect(
             .get("tools")
             .and_then(Value::as_array)
             .map_or(0, Vec::len),
+        max_tokens: ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+            .iter()
+            .find_map(|k| value.get(*k).and_then(Value::as_u64)),
         ..Default::default()
     };
     let mut walk = Walk {
@@ -128,6 +136,7 @@ pub fn inspect(
         policy: *policy,
         tally: Tally::default(),
         path: Vec::new(),
+        models: Vec::new(),
     };
     walk.value(&mut value);
     // Read after the walk, so a secret put in the model field is redacted.
@@ -136,6 +145,7 @@ pub fn inspect(
         .and_then(Value::as_str)
         .map(str::to_string);
     insp.findings = walk.tally.done(policy);
+    insp.models = walk.models;
     insp.enforced = Some(value.to_string().into_bytes());
     Ok(insp)
 }
@@ -238,6 +248,7 @@ struct Walk {
     policy: Policy,
     tally: Tally,
     path: Vec<Seg>,
+    models: Vec<String>,
 }
 
 impl Walk {
@@ -267,6 +278,11 @@ impl Walk {
                     self.path.push(Seg::Key(key));
                     changed |= self.value(&mut child);
                     self.path.pop();
+                    if clean == "model"
+                        && let Value::String(m) = &child
+                    {
+                        self.models.push(m.clone());
+                    }
                     map.insert(clean, child);
                 }
                 changed

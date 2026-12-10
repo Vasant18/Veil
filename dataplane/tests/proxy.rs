@@ -609,7 +609,7 @@ fn post_key(url: &str, key: &str, body: &str) -> Request<Full<Bytes>> {
 async fn a_key_over_its_limits_gets_429_and_others_do_not() {
     let api = fake_api((0..10).map(|_| Reply::Json(ANSWER.into())).collect()).await;
     let v = veil(&format!(
-        "[limits]\nrequests_per_minute = 2\ntokens_per_minute = 60\n{}",
+        "[limits]\nrequests_per_minute = 10\ntokens_per_minute = 60\n{}",
         route("/", &api.url, "auto")
     ))
     .await;
@@ -744,5 +744,77 @@ async fn logged_findings_do_not_count_as_redactions() {
     assert!(
         !v.audit_text().contains("vessey@example.com"),
         "the address itself reached the log"
+    );
+}
+
+#[tokio::test]
+async fn two_different_keys_in_one_request_are_refused() {
+    let api = fake_api(vec![]).await;
+    let v = veil(&route("/", &api.url, "auto")).await;
+    let mut r = post_key(&format!("{}/v1/messages", v.url), "junk-that-changes", "{}");
+    r.headers_mut()
+        .insert("authorization", "Bearer the-real-key".parse().unwrap());
+    assert_eq!(client().request(r).await.unwrap().status(), 400);
+    assert!(
+        v.records(1).await[0]["note"]
+            .as_str()
+            .unwrap()
+            .contains("more than one API key")
+    );
+    assert!(api.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_allow_list_covers_every_model_and_calls_that_name_none() {
+    let api = fake_api(vec![]).await;
+    let v = veil(&format!(
+        "allow_models = [\"claude-sonnet-*\"]\n{}",
+        route("/", &api.url, "anthropic")
+    ))
+    .await;
+    let c = client();
+    // A batch names a model per request inside it.
+    let batch = r#"{"requests":[{"custom_id":"a","params":{"model":"claude-sonnet-5"}},{"custom_id":"b","params":{"model":"claude-opus-5"}}]}"#;
+    assert_eq!(
+        c.request(post(&format!("{}/v1/messages/batches", v.url), batch))
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        c.request(post(
+            &format!("{}/v1/messages", v.url),
+            r#"{"messages":[]}"#
+        ))
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+    assert!(api.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_in_no_known_format_still_counts_its_tokens() {
+    // A path VEIL does not parse, answering with OpenAI-style usage.
+    let reply = r#"{"id":"x","usage":{"prompt_tokens":500,"completion_tokens":100}}"#;
+    let api = fake_api(vec![Reply::Json(reply.into()), Reply::Json(reply.into())]).await;
+    let v = veil(&format!(
+        "[limits]\ntokens_per_minute = 550\n{}",
+        route("/", &api.url, "auto")
+    ))
+    .await;
+    let url = format!("{}/v1/some/new/endpoint", v.url);
+    let r = client().request(post_key(&url, "k", "{}")).await.unwrap();
+    r.into_body().collect().await.unwrap();
+    v.records(1).await;
+    assert_eq!(
+        client()
+            .request(post_key(&url, "k", "{}"))
+            .await
+            .unwrap()
+            .status(),
+        429
     );
 }

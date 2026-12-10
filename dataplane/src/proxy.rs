@@ -76,7 +76,7 @@ impl Proxy {
             .enable_http1()
             .wrap_connector(http);
         Arc::new(Proxy {
-            limiter: Arc::new(Limiter::new(cfg.limits)),
+            limiter: Limiter::new(cfg.limits),
             cfg,
             client: Client::builder(TokioExecutor::new()).build(tls),
             audit,
@@ -94,7 +94,7 @@ impl Proxy {
             // Never the query string: keys are sometimes passed in it.
             path: req.uri().path().to_string(),
             mode: self.cfg.mode,
-            key: limits::key_id(req.headers()),
+            key: "none".into(),
             action: Action::Forwarded,
             model: None,
             stream: false,
@@ -166,9 +166,20 @@ impl Proxy {
         rec.route = Some(route.prefix.clone());
         rec.format = format;
         let monitor = self.cfg.mode == Mode::Monitor;
+        let mut would_refuse = None;
+        let mut would_limit = None;
+
+        // The key VEIL counts must be the one the upstream bills.
+        match limits::key_id(&parts.headers) {
+            Ok(k) => rec.key = k,
+            Err(msg) if monitor => {
+                rec.key = "conflicting".into();
+                would_refuse = Some(msg);
+            }
+            Err(msg) => return Err(refuse(StatusCode::BAD_REQUEST, msg)),
+        }
 
         // Checked before the body is read: a limited key costs nothing more.
-        let mut would_limit = None;
         if let Verdict::Deny { why, retry_after } = self.limiter.check(&rec.key, Instant::now()) {
             if !monitor {
                 return Err(Fail {
@@ -217,14 +228,18 @@ impl Proxy {
             }))
             .unwrap_or_else(|_| Err(inspect::Refusal(FAILED.into())))
         };
+        let mut named: (Vec<String>, Option<u64>) = (Vec::new(), None);
         let send = match checked {
             Ok(Inspection {
                 model,
                 stream,
                 tools_offered,
+                max_tokens,
+                models,
                 findings,
                 enforced,
             }) => {
+                named = (models, max_tokens);
                 rec.model = model;
                 rec.stream = stream;
                 rec.tools_offered = tools_offered;
@@ -267,13 +282,50 @@ impl Proxy {
             Err(inspect::Refusal(msg)) => return Err(refuse(StatusCode::BAD_REQUEST, msg)),
         };
 
-        if let Some(model) = &rec.model
-            && !self.cfg.model_allowed(model)
-        {
-            let msg = format!("model {model} is not on this VEIL's allow list");
-            if !monitor {
-                return Err(refuse(StatusCode::FORBIDDEN, msg));
+        // Every model the body names must be allowed, nested ones (a batch)
+        // included, and a call to a known API must name one.
+        let (models, max_tokens) = named;
+        if !self.cfg.allow_models.is_empty() {
+            let refused = match models.iter().find(|m| !self.cfg.model_allowed(m)) {
+                Some(m) => Some(format!("model {m} is not on this VEIL's allow list")),
+                None if models.is_empty()
+                    && format.is_some()
+                    && parts.method == hyper::Method::POST =>
+                {
+                    Some(
+                        "the request names no model, and this VEIL allows only listed ones"
+                            .to_string(),
+                    )
+                }
+                None => None,
+            };
+            if let Some(msg) = refused {
+                if !monitor {
+                    return Err(refuse(StatusCode::FORBIDDEN, msg));
+                }
+                would_refuse = Some(msg);
             }
+        }
+
+        // Tokens are reserved before the call, so requests in flight count.
+        let estimate = send.len() as u64 / 3 + max_tokens.unwrap_or(4096);
+        let reservation = match self.limiter.reserve(&rec.key, estimate, Instant::now()) {
+            Ok(r) => r,
+            Err(Verdict::Deny { why, retry_after }) if !monitor => {
+                return Err(Fail {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    msg: why,
+                    action: Some(Action::Limited),
+                    retry_after: Some(retry_after),
+                });
+            }
+            Err(Verdict::Deny { why, .. }) => {
+                would_limit = Some(why);
+                None
+            }
+            Err(Verdict::Allow) => None,
+        };
+        if let Some(msg) = would_refuse {
             rec.action = Action::WouldRefuse;
             rec.note = Some(msg);
         }
@@ -314,15 +366,20 @@ impl Proxy {
         strip_hop_by_hop(&mut rparts.headers);
         rparts.headers.append(header::VIA, VIA);
         let audit = self.audit.clone();
-        let limiter = self.limiter.clone();
         let mut rec = rec.clone();
+        let status = rec.status.unwrap_or(0);
         let done = move |summary: Summary| {
-            let u = &summary.usage;
-            limiter.spend(
-                &rec.key,
-                u.input + u.output + u.cache_read + u.cache_write,
-                Instant::now(),
-            );
+            if let Some(r) = reservation {
+                let u = &summary.usage;
+                let used = u.input + u.output + u.cache_read + u.cache_write;
+                // No usage reported: the estimate is spent, so an answer VEIL
+                // cannot read is not free.
+                r.settle(
+                    (used > 0).then_some(used),
+                    (200..400).contains(&status),
+                    Instant::now(),
+                );
+            }
             rec.answer = Some(summary);
             rec.duration_ms = start.elapsed().as_millis() as u64;
             audit.log(rec);
