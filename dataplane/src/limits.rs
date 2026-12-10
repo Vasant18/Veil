@@ -50,8 +50,15 @@ pub const MAX_ESTIMATE: u64 = 1 << 24;
 /// query_key refuses a request with a credential in its query string:
 /// VEIL counts keys from headers, so one passed this way would go uncounted.
 pub fn query_key(query: Option<&str>) -> Result<(), String> {
-    for pair in query.unwrap_or("").split('&') {
-        let name = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+    for pair in query.unwrap_or("").split(['&', ';']) {
+        // Names are compared decoded: "ap%69_key" is api_key to the upstream.
+        let raw = pair.split('=').next().unwrap_or("");
+        let name = percent_decode(raw)
+            .ok_or_else(|| {
+                "the query string has a parameter name that does not decode".to_string()
+            })?
+            .trim()
+            .to_ascii_lowercase();
         if matches!(
             name.as_str(),
             "key" | "api_key" | "api-key" | "apikey" | "access_token" | "token" | "x-api-key"
@@ -62,6 +69,30 @@ pub fn query_key(query: Option<&str>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// key_id is the fingerprint of the API key a request carries, or "none".
@@ -512,7 +543,16 @@ mod tests {
     #[test]
     fn credentials_in_the_query_string_are_refused() {
         assert!(query_key(None).is_ok() && query_key(Some("beta=true&stream=1")).is_ok());
-        for q in ["key=abc", "x=1&API_KEY=abc", "access_token=t"] {
+        for q in [
+            "key=abc",
+            "x=1&API_KEY=abc",
+            "access_token=t",
+            "ap%69_key=abc",
+            "x=1;key=abc",
+            "%6B%65%79=abc",
+            "bad%zz=1",
+            "api+key=1&%20key%20=2",
+        ] {
             assert!(query_key(Some(q)).is_err(), "{q}");
         }
     }

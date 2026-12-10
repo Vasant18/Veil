@@ -371,6 +371,14 @@ impl Proxy {
         // VEIL asked for a plain answer. One that comes compressed anyway
         // cannot be checked, so in enforce mode it is not passed on.
         if encoded && redacts && !monitor {
+            // The upstream did the work, so its estimate is spent.
+            if let Some(r) = reservation {
+                r.settle(
+                    None,
+                    rec.status.is_some_and(|s| (200..400).contains(&s)),
+                    Instant::now(),
+                );
+            }
             return Err(Fail {
                 status: StatusCode::BAD_GATEWAY,
                 msg: "the answer came compressed, and VEIL reads only plain answers".into(),
