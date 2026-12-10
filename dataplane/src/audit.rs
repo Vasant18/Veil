@@ -102,10 +102,107 @@ fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
+/// What VEIL did with an MCP message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAction {
+    Forwarded,
+    Redacted,
+    WouldRedact,
+    /// A tool call a rule denied: the server never saw it.
+    Blocked,
+    WouldBlock,
+    /// Tools held back from the agent: changed since pinned, or not approved.
+    HeldBack,
+    WouldHoldBack,
+    /// A message VEIL could not read, not passed on.
+    Dropped,
+    /// VEIL could not do its check (the pins file failed, say).
+    Failed,
+}
+
+/// McpRecord is one line of the audit log for an MCP message.
+#[derive(Clone, Debug, Serialize)]
+pub struct McpRecord {
+    pub kind: &'static str,
+    pub ts_ms: u64,
+    pub id: String,
+    pub server: String,
+    pub transport: &'static str,
+    pub direction: &'static str,
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    pub mode: Mode,
+    pub action: McpAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules_noted: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<Found>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub held_back: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub audit_dropped: u64,
+}
+
+impl McpRecord {
+    pub fn new(
+        server: &str,
+        transport: &'static str,
+        direction: &'static str,
+        method: &str,
+        mode: Mode,
+    ) -> Self {
+        McpRecord {
+            kind: "mcp",
+            ts_ms: now_ms(),
+            id: uuid::Uuid::now_v7().to_string(),
+            server: server.to_string(),
+            transport,
+            direction,
+            method: method.to_string(),
+            tool: None,
+            mode,
+            action: McpAction::Forwarded,
+            rule: None,
+            rules_noted: Vec::new(),
+            findings: Vec::new(),
+            pinned: Vec::new(),
+            held_back: Vec::new(),
+            note: None,
+            audit_dropped: 0,
+        }
+    }
+
+    fn scrub(&mut self) {
+        let clean = |s: &mut String| *s = crate::detect::scrub(s);
+        clean(&mut self.method);
+        self.tool.as_mut().map(clean);
+        self.note.as_mut().map(clean);
+        self.rules_noted.iter_mut().for_each(clean);
+        self.pinned.iter_mut().for_each(clean);
+        self.held_back.iter_mut().for_each(clean);
+    }
+}
+
+/// A line of the audit log.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Line {
+    Http(Box<Record>),
+    Mcp(Box<McpRecord>),
+}
+
 /// Audit hands records to the writer. Cloning it is cheap.
 #[derive(Clone)]
 pub struct Audit {
-    tx: mpsc::Sender<Record>,
+    tx: mpsc::Sender<Line>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -116,6 +213,9 @@ impl Audit {
     pub fn start(dest: &str) -> std::io::Result<(Audit, JoinHandle<()>)> {
         let out: Box<dyn Write + Send> = if dest == "-" {
             Box::new(std::io::stdout())
+        } else if dest == "stderr" {
+            // For `veil mcp wrap`, whose stdout is the MCP channel.
+            Box::new(std::io::stderr())
         } else {
             Box::new(
                 std::fs::OpenOptions::new()
@@ -138,7 +238,17 @@ impl Audit {
     pub fn log(&self, mut r: Record) {
         r.scrub();
         r.audit_dropped = self.dropped.load(Ordering::Relaxed);
-        if self.tx.try_send(r).is_err() {
+        self.send(Line::Http(Box::new(r)));
+    }
+
+    pub fn log_mcp(&self, mut r: McpRecord) {
+        r.scrub();
+        r.audit_dropped = self.dropped.load(Ordering::Relaxed);
+        self.send(Line::Mcp(Box::new(r)));
+    }
+
+    fn send(&self, line: Line) {
+        if self.tx.try_send(line).is_err() {
             let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
                 eprintln!("veil: the audit log is falling behind; {n} records dropped so far");
@@ -147,7 +257,7 @@ impl Audit {
     }
 }
 
-fn write_all(mut rx: mpsc::Receiver<Record>, out: Box<dyn Write + Send>) {
+fn write_all(mut rx: mpsc::Receiver<Line>, out: Box<dyn Write + Send>) {
     let mut out = std::io::BufWriter::new(out);
     while let Some(r) = rx.blocking_recv() {
         let mut batch = vec![r];

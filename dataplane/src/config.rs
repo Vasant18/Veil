@@ -20,9 +20,13 @@ use std::net::SocketAddr;
 use hyper::Uri;
 use serde::{Deserialize, Serialize};
 
+use std::path::PathBuf;
+
 use crate::detect::Policy;
 use crate::inspect::Format;
 use crate::limits::Limits;
+use crate::pins::Pins;
+use crate::rules::{self, Rules};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,6 +46,64 @@ pub enum RouteFormat {
     Auto,
     Anthropic,
     Openai,
+    /// An MCP server over Streamable HTTP: tool calls and results are checked.
+    Mcp,
+}
+
+/// What to do with a tool that changed since it was pinned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnChange {
+    /// Hold it back from the agent until `veil mcp approve`.
+    #[default]
+    Block,
+    Log,
+}
+
+/// What to do with a tool never seen before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnNew {
+    /// Pin it and let it through: trust on first use.
+    #[default]
+    Allow,
+    /// Hold it back until approved.
+    Block,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct McpFile {
+    pins: Option<String>,
+    on_change: OnChange,
+    on_new: OnNew,
+    strip_invisible: bool,
+    default: rules::Action,
+    rules: Vec<rules::RuleFile>,
+}
+
+impl Default for McpFile {
+    fn default() -> Self {
+        McpFile {
+            pins: None,
+            on_change: OnChange::Block,
+            on_new: OnNew::Allow,
+            strip_invisible: true,
+            default: rules::Action::Allow,
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// The MCP firewall's settings, for `veil mcp wrap` and `format = "mcp"` routes.
+#[derive(Clone, Debug)]
+pub struct McpConfig {
+    pub pins: PathBuf,
+    pub on_change: OnChange,
+    pub on_new: OnNew,
+    /// Remove invisible characters from tool descriptions and results.
+    pub strip_invisible: bool,
+    pub rules: Rules,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +119,8 @@ struct File {
     #[serde(default)]
     allow_models: Vec<String>,
     #[serde(default)]
+    mcp: McpFile,
+    #[serde(default)]
     routes: Vec<RouteFile>,
 }
 
@@ -67,6 +131,8 @@ struct RouteFile {
     upstream: String,
     #[serde(default)]
     format: RouteFormat,
+    /// For an MCP route, the server's name in pins, rules and the log.
+    name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +140,7 @@ pub struct Route {
     pub prefix: String,
     pub upstream: Uri,
     pub format: RouteFormat,
+    pub name: String,
 }
 
 impl Route {
@@ -83,6 +150,7 @@ impl Route {
             RouteFormat::Anthropic => Some(Format::Anthropic),
             RouteFormat::Openai => Some(Format::Openai),
             RouteFormat::Auto => Format::detect(path),
+            RouteFormat::Mcp => None,
         }
     }
 }
@@ -99,6 +167,7 @@ pub struct Config {
     /// Models a request may name: exact, or a prefix ending in *. Empty
     /// allows any.
     pub allow_models: Vec<String>,
+    pub mcp: McpConfig,
     pub routes: Vec<Route>,
 }
 
@@ -120,6 +189,17 @@ impl Config {
             detect: f.detect,
             limits: f.limits,
             allow_models: f.allow_models,
+            mcp: McpConfig {
+                pins: f
+                    .mcp
+                    .pins
+                    .map(|p| home(&p))
+                    .unwrap_or_else(Pins::default_path),
+                on_change: f.mcp.on_change,
+                on_new: f.mcp.on_new,
+                strip_invisible: f.mcp.strip_invisible,
+                rules: Rules::compile(f.mcp.rules, f.mcp.default)?,
+            },
             routes: Vec::new(),
         };
         let routes = if f.routes.is_empty() {
@@ -127,6 +207,7 @@ impl Config {
                 prefix: "/".into(),
                 upstream: DEFAULT_UPSTREAM.into(),
                 format: RouteFormat::Auto,
+                name: None,
             }]
         } else {
             f.routes
@@ -159,10 +240,19 @@ impl Config {
                     "route {prefix}: put credentials in headers, not the upstream's query string"
                 ));
             }
+            let name = r.name.unwrap_or_else(|| prefix.clone());
+            if cfg.routes.iter().any(|x| {
+                x.format == RouteFormat::Mcp && r.format == RouteFormat::Mcp && x.name == name
+            }) {
+                return Err(format!(
+                    "mcp route name {name:?} is used twice; pins are kept by name"
+                ));
+            }
             cfg.routes.push(Route {
                 prefix,
                 upstream,
                 format: r.format,
+                name,
             });
         }
         for m in &cfg.allow_models {
@@ -228,6 +318,14 @@ impl Config {
 
 fn is_local(u: &Uri) -> bool {
     matches!(u.host(), Some("localhost" | "127.0.0.1" | "::1" | "[::1]"))
+}
+
+/// home expands a leading ~/ to $HOME, as a shell would.
+fn home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(h)) => PathBuf::from(h).join(rest),
+        _ => PathBuf::from(path),
+    }
 }
 
 #[cfg(test)]
