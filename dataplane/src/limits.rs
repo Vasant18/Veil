@@ -43,6 +43,27 @@ impl Limits {
     }
 }
 
+/// The largest estimate one request may reserve: more than any model's
+/// output, small enough that sums of them cannot overflow.
+pub const MAX_ESTIMATE: u64 = 1 << 24;
+
+/// query_key refuses a request with a credential in its query string:
+/// VEIL counts keys from headers, so one passed this way would go uncounted.
+pub fn query_key(query: Option<&str>) -> Result<(), String> {
+    for pair in query.unwrap_or("").split('&') {
+        let name = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "key" | "api_key" | "api-key" | "apikey" | "access_token" | "token" | "x-api-key"
+        ) {
+            return Err(format!(
+                "the query string carries a credential ({name}); send it in a header"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// key_id is the fingerprint of the API key a request carries, or "none".
 /// Different keys in x-api-key, api-key and Authorization are an error:
 /// VEIL would count one while the upstream bills the other.
@@ -216,10 +237,12 @@ impl Limiter {
                 .pruned
                 .is_none_or(|t| now.duration_since(t) >= PRUNE_EVERY)
             {
-                // Keys the upstream never accepted go first; then any idle a day.
-                shard
-                    .keys
-                    .retain(|_, s| s.verified && now.duration_since(s.seen) < DAY);
+                // Keys the upstream never accepted go first, then any idle a
+                // day; a key with tokens in flight stays, or its spend is lost.
+                shard.keys.retain(|_, s| {
+                    s.minute.reserved + s.day.reserved > 0
+                        || (s.verified && now.duration_since(s.seen) < DAY)
+                });
                 shard.pruned = Some(now);
             }
             if shard.keys.len() >= MAX_KEYS {
@@ -280,7 +303,7 @@ impl Limiter {
             for (limit, window, len, name) in [(l.tokens_per_minute, &mut s.minute, MINUTE, "minute"), (l.tokens_per_day, &mut s.day, DAY, "day")] {
                 let w = window.at(now, len);
                 if let Some(limit) = limit
-                    && w.used + w.reserved >= limit
+                    && w.used.saturating_add(w.reserved) >= limit
                 {
                     return Err(Verdict::Deny {
                         why: format!("this key has used {} and has {} in flight of its {limit} tokens per {name}", w.used, w.reserved),
@@ -288,8 +311,8 @@ impl Limiter {
                     });
                 }
             }
-            s.minute.reserved += tokens;
-            s.day.reserved += tokens;
+            s.minute.reserved = s.minute.reserved.saturating_add(tokens);
+            s.day.reserved = s.day.reserved.saturating_add(tokens);
             Ok(Some(Reservation { limiter: self.clone(), key: key.to_string(), tokens, minute: s.minute.start, day: s.day.start, settled: false }))
         })
     }
@@ -314,7 +337,8 @@ impl Limiter {
                 if window.start == start {
                     window.reserved = window.reserved.saturating_sub(reserved);
                 }
-                window.at(now, len).used += spend;
+                let w = window.at(now, len);
+                w.used = w.used.saturating_add(spend);
             }
         });
     }
@@ -472,6 +496,25 @@ mod tests {
         assert_eq!(key_id(&h).unwrap(), id);
         h.insert("authorization", "Bearer sk-other".parse().unwrap());
         assert!(key_id(&h).is_err());
+    }
+
+    #[test]
+    fn huge_numbers_saturate_rather_than_wrap() {
+        let l = tokens(1000, 1_000_000);
+        let t = Instant::now();
+        let a = l.reserve("k", u64::MAX, t).unwrap().unwrap();
+        // A wrapped sum would look tiny and let this through.
+        assert!(l.reserve("k", u64::MAX, t).is_err());
+        a.settle(Some(u64::MAX), true, t);
+        assert!(l.reserve("k", 1, t).is_err());
+    }
+
+    #[test]
+    fn credentials_in_the_query_string_are_refused() {
+        assert!(query_key(None).is_ok() && query_key(Some("beta=true&stream=1")).is_ok());
+        for q in ["key=abc", "x=1&API_KEY=abc", "access_token=t"] {
+            assert!(query_key(Some(q)).is_err(), "{q}");
+        }
     }
 
     #[test]

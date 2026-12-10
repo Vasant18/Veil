@@ -170,7 +170,9 @@ impl Proxy {
         let mut would_limit = None;
 
         // The key VEIL counts must be the one the upstream bills.
-        match limits::key_id(&parts.headers) {
+        let key =
+            limits::query_key(parts.uri.query()).and_then(|()| limits::key_id(&parts.headers));
+        match key {
             Ok(k) => rec.key = k,
             Err(msg) if monitor => {
                 rec.key = "conflicting".into();
@@ -283,14 +285,17 @@ impl Proxy {
         };
 
         // Every model the body names must be allowed, nested ones (a batch)
-        // included, and a call to a known API must name one.
+        // included, and any call that sends a body must name one: what cannot
+        // be told apart (a file upload, a form) is refused, not let through.
         let (models, max_tokens) = named;
         if !self.cfg.allow_models.is_empty() {
             let refused = match models.iter().find(|m| !self.cfg.model_allowed(m)) {
                 Some(m) => Some(format!("model {m} is not on this VEIL's allow list")),
                 None if models.is_empty()
-                    && format.is_some()
-                    && parts.method == hyper::Method::POST =>
+                    && matches!(
+                        parts.method,
+                        hyper::Method::POST | hyper::Method::PUT | hyper::Method::PATCH
+                    ) =>
                 {
                     Some(
                         "the request names no model, and this VEIL allows only listed ones"
@@ -308,7 +313,8 @@ impl Proxy {
         }
 
         // Tokens are reserved before the call, so requests in flight count.
-        let estimate = send.len() as u64 / 3 + max_tokens.unwrap_or(4096);
+        let estimate = (send.len() as u64 / 3)
+            .saturating_add(max_tokens.unwrap_or(4096).min(limits::MAX_ESTIMATE));
         let reservation = match self.limiter.reserve(&rec.key, estimate, Instant::now()) {
             Ok(r) => r,
             Err(Verdict::Deny { why, retry_after }) if !monitor => {
@@ -356,6 +362,22 @@ impl Proxy {
         rec.status = Some(resp.status().as_u16());
 
         let (mut rparts, rbody) = resp.into_parts();
+        let policy = self.cfg.detect;
+        let redacts = [policy.secrets, policy.pii, policy.entropy].contains(&Act::Redact);
+        let encoded = rparts
+            .headers
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+        // VEIL asked for a plain answer. One that comes compressed anyway
+        // cannot be checked, so in enforce mode it is not passed on.
+        if encoded && redacts && !monitor {
+            return Err(Fail {
+                status: StatusCode::BAD_GATEWAY,
+                msg: "the answer came compressed, and VEIL reads only plain answers".into(),
+                action: Some(Action::Refused),
+                retry_after: None,
+            });
+        }
         let content_type = rparts
             .headers
             .get(header::CONTENT_TYPE)
@@ -385,8 +407,6 @@ impl Proxy {
             audit.log(rec);
         };
 
-        let policy = self.cfg.detect;
-        let redacts = [policy.secrets, policy.pii, policy.entropy].contains(&Act::Redact);
         match format {
             // Enforce mode, a known API: the answer is rewritten so a secret
             // the model writes never reaches the agent.

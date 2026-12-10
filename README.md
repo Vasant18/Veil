@@ -88,12 +88,16 @@ Detectors, answers and limits (milestone 2):
 | A secret inside a thinking block | Passed untouched and logged: Claude signs thinking blocks and checks them when the agent sends them back, so an edited one would break the conversation | `thinking_passes_untouched` |
 | A streamed event that never ends | The stream stops with an error event: what cannot be checked is not sent | `an_event_that_never_ends_stops_the_stream` |
 | A key sending too many requests, or spending too many tokens | 429 with `Retry-After`, per key fingerprint (12 hex digits of its SHA-256; the key itself is never kept). Requests per minute from a token bucket; tokens per minute and per day from what answers report | `a_key_over_its_limits_gets_429_and_others_do_not`, `requests_per_minute_allow_a_burst_then_refill`, `tokens_are_settled_from_the_answer_and_refused_until_the_window_turns` |
-| Many requests at once, before any has reported its tokens | Each reserves an estimate (its size and its `max_tokens`) before the call; new ones are refused while spent and reserved tokens fill the window | `requests_in_flight_count_against_the_budget` |
+| Many requests at once, before any has reported its tokens | Each reserves an estimate (its size and the largest of its `max_tokens` fields) before the call; new ones are refused while spent and reserved tokens fill the window, and a key with tokens in flight is never pruned | `requests_in_flight_count_against_the_budget` |
 | An answer VEIL cannot read, on a path it does not parse | Usage is read from any JSON or stream answer; one that reports none spends its estimate | `an_answer_with_no_usage_spends_the_estimate`, `an_answer_in_no_known_format_still_counts_its_tokens` |
 | A junk key in `x-api-key` and the real one in `Authorization`, to dodge the count | Two different keys in one request are refused (400) | `two_different_keys_in_one_request_are_refused`, `keys_are_fingerprinted_and_two_keys_are_refused` |
 | A flood of made-up keys to push a real key's state out of the table | The table has a hard size; keys the upstream never accepted are forgotten first | `made_up_keys_cannot_push_out_a_real_one` |
 | A model you did not allow, nested in a batch, or no model at all | Every `model` the body names must be on `allow_models`, and a POST to a known API must name one (403) | `only_allowed_models_go_through`, `the_allow_list_covers_every_model_and_calls_that_name_none` |
 | Monitor mode and limits | Nothing is refused; the record says `would_limit` | `monitor_mode_only_notes_a_key_over_its_limit` |
+| An upstream that compresses its answer anyway | VEIL asks for plain answers; in enforce mode one that still comes compressed is refused (502), since it could not be checked | `a_compressed_answer_is_not_passed_on_unchecked` |
+| A credential in the query string (`?key=…`) | Refused: VEIL counts keys from headers, so one passed this way would go uncounted | `a_key_in_the_query_string_is_refused`, `credentials_in_the_query_string_are_refused` |
+| A huge `max_tokens`, to wrap the budget arithmetic | Estimates are capped and every sum saturates | `huge_numbers_saturate_rather_than_wrap` |
+| With `allow_models` set, a body that names no model (a file upload, a form) | Refused (403): what cannot be told apart is not let through | `with_an_allow_list_a_body_that_names_no_model_is_refused` |
 
 The one-file version (`learn/`):
 

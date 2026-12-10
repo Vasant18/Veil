@@ -125,9 +125,11 @@ pub fn inspect(
             .get("tools")
             .and_then(Value::as_array)
             .map_or(0, Vec::len),
+        // The largest one given: an upstream may read any of them.
         max_tokens: ["max_tokens", "max_completion_tokens", "max_output_tokens"]
             .iter()
-            .find_map(|k| value.get(*k).and_then(Value::as_u64)),
+            .filter_map(|k| value.get(*k).and_then(Value::as_u64))
+            .max(),
         ..Default::default()
     };
     let mut walk = Walk {

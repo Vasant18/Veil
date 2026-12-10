@@ -33,6 +33,8 @@ struct Seen {
 /// for the release (if any), then sends the rest.
 enum Reply {
     Json(String),
+    /// An answer marked gzip, though VEIL asked for a plain one.
+    Gzip(Vec<u8>),
     Stream(Vec<String>, Option<oneshot::Receiver<()>>),
 }
 
@@ -79,7 +81,13 @@ async fn fake_api(replies: Vec<Reply>) -> Api {
                             .next()
                             .unwrap_or(Reply::Json("{}".into()));
                         let (mut tx, chan) = Channel::<Bytes, Infallible>::new(8);
+                        let mut encoding = None;
                         let ct = match reply {
+                            Reply::Gzip(bytes) => {
+                                tokio::spawn(async move { tx.send_data(Bytes::from(bytes)).await });
+                                encoding = Some("gzip");
+                                "application/json"
+                            }
                             Reply::Json(text) => {
                                 tokio::spawn(async move { tx.send_data(Bytes::from(text)).await });
                                 "application/json"
@@ -100,12 +108,11 @@ async fn fake_api(replies: Vec<Reply>) -> Api {
                                 "text/event-stream"
                             }
                         };
-                        Ok::<_, Infallible>(
-                            Response::builder()
-                                .header("content-type", ct)
-                                .body(chan)
-                                .unwrap(),
-                        )
+                        let mut resp = Response::builder().header("content-type", ct);
+                        if let Some(e) = encoding {
+                            resp = resp.header("content-encoding", e);
+                        }
+                        Ok::<_, Infallible>(resp.body(chan).unwrap())
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -204,7 +211,7 @@ async fn enforce_redacts_and_audits() {
     let v = veil(&route("/", &api.url, "auto")).await;
     let resp = client()
         .request(post(
-            &format!("{}/v1/messages?key=in-the-query", v.url),
+            &format!("{}/v1/messages?beta=in-the-query", v.url),
             ask_with_key(),
         ))
         .await
@@ -222,7 +229,7 @@ async fn enforce_redacts_and_audits() {
         body.contains("deploy with [REDACTED:aws_access_key]") && !body.contains(&aws()),
         "{body}"
     );
-    assert_eq!(up.path, "/v1/messages?key=in-the-query");
+    assert_eq!(up.path, "/v1/messages?beta=in-the-query");
     assert_eq!(up.headers["x-api-key"], "test-key");
     assert!(
         !up.headers.contains_key("accept-encoding"),
@@ -817,4 +824,53 @@ async fn an_answer_in_no_known_format_still_counts_its_tokens() {
             .status(),
         429
     );
+}
+
+#[tokio::test]
+async fn a_compressed_answer_is_not_passed_on_unchecked() {
+    let api = fake_api(vec![Reply::Gzip(vec![0x1f, 0x8b, 8, 0, 0, 0])]).await;
+    let v = veil(&route("/", &api.url, "auto")).await;
+    let r = client()
+        .request(post(&format!("{}/v1/messages", v.url), "{}"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 502);
+    assert!(
+        v.records(1).await[0]["note"]
+            .as_str()
+            .unwrap()
+            .contains("came compressed")
+    );
+}
+
+#[tokio::test]
+async fn a_key_in_the_query_string_is_refused() {
+    let api = fake_api(vec![]).await;
+    let v = veil(&route("/", &api.url, "auto")).await;
+    let r = client()
+        .request(post(&format!("{}/v1/messages?key=real-key", v.url), "{}"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert!(!v.audit_text().contains("real-key"));
+    assert!(api.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn with_an_allow_list_a_body_that_names_no_model_is_refused() {
+    let api = fake_api(vec![]).await;
+    let v = veil(&format!(
+        "allow_models = [\"claude-sonnet-*\"]\n{}",
+        route("/", &api.url, "auto")
+    ))
+    .await;
+    // A file upload on a path VEIL does not parse.
+    let upload = Request::post(format!("{}/v1/files", v.url))
+        .header("content-type", "multipart/form-data; boundary=x")
+        .body(Full::new(Bytes::from_static(
+            b"--x\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nclaude-opus-5\r\n--x--",
+        )))
+        .unwrap();
+    assert_eq!(client().request(upload).await.unwrap().status(), 403);
+    assert!(api.seen.lock().unwrap().is_empty());
 }
