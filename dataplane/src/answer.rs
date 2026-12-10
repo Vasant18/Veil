@@ -70,7 +70,8 @@ pub struct Summary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip)]
-    pub(crate) text: String,
+    /// What the model wrote, per choice (OpenAI's n > 1), for scanning.
+    pub(crate) text: std::collections::BTreeMap<u64, String>,
 }
 
 impl Summary {
@@ -82,22 +83,28 @@ impl Summary {
     }
 
     fn text(&mut self, s: &str) {
-        let room = MAX_TEXT.saturating_sub(self.text.len());
-        if s.len() > room {
+        self.text_for(0, s);
+    }
+
+    /// text_for keeps what choice wrote, up to MAX_TEXT over all choices.
+    fn text_for(&mut self, choice: u64, s: &str) {
+        let used: usize = self.text.values().map(String::len).sum();
+        let room = MAX_TEXT.saturating_sub(used);
+        let mut end = s.len().min(room);
+        if end < s.len() {
             self.cut = true;
-            let mut end = room;
             while end > 0 && !s.is_char_boundary(end) {
                 end -= 1;
             }
-            self.text.push_str(&s[..end]);
-        } else {
-            self.text.push_str(s);
         }
+        self.text.entry(choice).or_default().push_str(&s[..end]);
     }
 
     fn finish(&mut self, policy: &Policy) {
         let mut tally = Tally::default();
-        tally.add(Part::Assistant, &detect::find(&self.text, policy));
+        for text in self.text.values() {
+            tally.add(Part::Assistant, &detect::find(text, policy));
+        }
         self.findings = tally.done(policy);
     }
 }
@@ -288,17 +295,18 @@ fn event(format: Format, data: &str, sum: &mut Summary) {
             if let Some(m) = s(&v, "model") {
                 sum.model = Some(m);
             }
-            if let Some(c) = v["choices"].get(0) {
+            for (pos, c) in v["choices"].as_array().into_iter().flatten().enumerate() {
+                let choice = c["index"].as_u64().unwrap_or(pos as u64);
                 let d = &c["delta"];
                 if let Some(t) = d.get("content").and_then(Value::as_str) {
-                    sum.text(t);
+                    sum.text_for(choice, t);
                 }
                 for call in d["tool_calls"].as_array().into_iter().flatten() {
                     if let Some(name) = call["function"].get("name").and_then(Value::as_str) {
                         sum.tool_calls.push(name.to_string());
                     }
                     if let Some(args) = call["function"].get("arguments").and_then(Value::as_str) {
-                        sum.text(args);
+                        sum.text_for(choice, args);
                     }
                 }
                 if let Some(r) = s(c, "finish_reason") {
@@ -334,15 +342,19 @@ fn reply(format: Format, v: &Value, sum: &mut Summary) {
             }
         }
         Format::Openai => {
-            let c = &v["choices"][0];
-            sum.stop_reason = s(c, "finish_reason");
             openai_usage(&v["usage"], sum);
-            let m = &c["message"];
-            sum.text(m["content"].as_str().unwrap_or(""));
-            for call in m["tool_calls"].as_array().into_iter().flatten() {
-                sum.tool_calls
-                    .push(s(&call["function"], "name").unwrap_or_default());
-                sum.text(call["function"]["arguments"].as_str().unwrap_or(""));
+            for (pos, c) in v["choices"].as_array().into_iter().flatten().enumerate() {
+                let choice = c["index"].as_u64().unwrap_or(pos as u64);
+                if let Some(r) = s(c, "finish_reason") {
+                    sum.stop_reason = Some(r);
+                }
+                let m = &c["message"];
+                sum.text_for(choice, m["content"].as_str().unwrap_or(""));
+                for call in m["tool_calls"].as_array().into_iter().flatten() {
+                    sum.tool_calls
+                        .push(s(&call["function"], "name").unwrap_or_default());
+                    sum.text_for(choice, call["function"]["arguments"].as_str().unwrap_or(""));
+                }
             }
         }
     }

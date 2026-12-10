@@ -179,21 +179,28 @@ impl Rewriter {
         }
         // Only fields that are there are touched: indexing a missing one
         // would add it, and the last chunk often has no choices at all.
-        let Some(choice) = v
-            .get_mut("choices")
-            .and_then(Value::as_array_mut)
-            .and_then(|c| c.first_mut())
-        else {
+        let Some(choices) = v.get_mut("choices").and_then(Value::as_array_mut) else {
             return Some(false);
         };
-        let finished = choice.get("finish_reason").is_some_and(Value::is_string);
         let policy = self.policy;
         let mut changed = false;
-        if let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut) {
+        let mut finished = Vec::new();
+        // Every choice: with n > 1 each is its own answer, held apart.
+        for (pos, choice) in choices.iter_mut().enumerate() {
+            let c = choice
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(pos as u64);
+            if choice.get("finish_reason").is_some_and(Value::is_string) {
+                finished.push(c);
+            }
+            let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut) else {
+                continue;
+            };
             if let Some(Value::String(fragment)) = delta.get_mut("content") {
                 let block = self
                     .blocks
-                    .entry("content".into())
+                    .entry(format!("{c}:content"))
                     .or_insert_with(|| Block {
                         hold: Holdback::new(policy, Text::Prose),
                         field: "content",
@@ -220,7 +227,7 @@ impl Rewriter {
                 };
                 let block = self
                     .blocks
-                    .entry(format!("tool:{k}"))
+                    .entry(format!("{c}:tool:{k}"))
                     .or_insert_with(|| Block {
                         hold: Holdback::new(policy, Text::Json),
                         field: "arguments",
@@ -229,9 +236,16 @@ impl Rewriter {
                 changed = true;
             }
         }
-        // The held rest goes out before the chunk that says the answer is over.
-        if finished {
-            for key in self.blocks.keys().cloned().collect::<Vec<_>>() {
+        // A choice's held rest goes out before the chunk that ends it.
+        for c in finished {
+            let prefix = format!("{c}:");
+            for key in self
+                .blocks
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect::<Vec<_>>()
+            {
                 self.flush(&key, out);
             }
         }
@@ -266,7 +280,10 @@ impl Rewriter {
                 return;
             }
             Format::Openai => {
-                let delta = match key.strip_prefix("tool:") {
+                // Keys are "choice:content" and "choice:tool:index".
+                let (choice, what) = key.split_once(':').unwrap_or(("0", key));
+                let choice: u64 = choice.parse().unwrap_or(0);
+                let delta = match what.strip_prefix("tool:") {
                     Some(k) => {
                         json!({"tool_calls": [{"index": k.parse::<u64>().unwrap_or(0), "function": {"arguments": rest}}]})
                     }
@@ -275,7 +292,7 @@ impl Rewriter {
                 let mut chunk = self.openai_head.clone();
                 chunk.insert(
                     "choices".into(),
-                    json!([{"index": 0, "delta": delta, "finish_reason": null}]),
+                    json!([{"index": choice, "delta": delta, "finish_reason": null}]),
                 );
                 Value::Object(chunk)
             }
@@ -634,6 +651,52 @@ mod tests {
         assert!(!all.contains(&k));
         assert!(all.find(" now").unwrap() < all.find(r#""finish_reason":"stop""#).unwrap());
         assert!(all.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn every_choice_is_redacted_when_n_is_more_than_one() {
+        let k = aws();
+        let chunk = |c: u64, content: &str, finish: &str| {
+            format!(
+                r#"data: {{"id":"c1","choices":[{{"index":{c},"delta":{{"content":"{content}"}},"finish_reason":{finish}}}]}}"#
+            ) + "\n\n"
+        };
+        let both = format!(
+            r#"data: {{"id":"c1","choices":[{{"index":0,"delta":{{"content":"first {k}"}}}},{{"index":1,"delta":{{"content":"second {k}"}}}}]}}"#
+        ) + "\n\n";
+        let chunks = [
+            both,
+            chunk(0, " end0", r#""stop""#),
+            chunk(1, " end1", r#""stop""#),
+            "data: [DONE]\n\n".to_string(),
+        ];
+        let mut r = Rewriter::new(Format::Openai, Policy::default());
+        let mut all = String::new();
+        for c in &chunks {
+            all += &String::from_utf8(r.feed(c.as_bytes()).unwrap()).unwrap();
+        }
+        all += &String::from_utf8(r.finish()).unwrap();
+        assert!(!all.contains(&k), "a choice went out unredacted:\n{all}");
+        let mut text = [String::new(), String::new()];
+        for ev in all.split("\n\n") {
+            let Some(d) = ev.strip_prefix("data: ") else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(d) else {
+                continue;
+            };
+            for ch in v["choices"].as_array().into_iter().flatten() {
+                let i = ch["index"].as_u64().unwrap() as usize;
+                text[i] += ch["delta"]["content"].as_str().unwrap_or("");
+            }
+        }
+        assert_eq!(
+            text,
+            [
+                "first [REDACTED:aws_access_key] end0",
+                "second [REDACTED:aws_access_key] end1"
+            ]
+        );
     }
 
     #[test]
