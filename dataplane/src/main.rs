@@ -19,6 +19,7 @@ use clap::Parser;
 use clap::Subcommand;
 use tokio::net::TcpListener;
 use veil::audit::Audit;
+use veil::classify::Classifier;
 use veil::config::{Config, Mode};
 use veil::mcp::Guard;
 use veil::pins::Pins;
@@ -45,6 +46,22 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Score texts with the prompt-injection classifier, or measure it on a
+    /// labelled set.
+    Classify {
+        /// The model directory, in place of the config's [classifier] model.
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// A JSONL file of {"text": ..., "label": 0 or 1}: prints how the
+        /// classifier does on it at several thresholds.
+        #[arg(long)]
+        eval: Option<PathBuf>,
+        /// With --eval, print the N worst mistakes of each kind.
+        #[arg(long, default_value_t = 0)]
+        show: usize,
+        /// Texts to score; without any, one per line from stdin.
+        text: Vec<String>,
+    },
     /// The MCP firewall.
     Mcp {
         #[command(subcommand)]
@@ -97,8 +114,15 @@ async fn main() -> ExitCode {
     if args.monitor {
         cfg.mode = Mode::Monitor;
     }
-    if let Some(Cmd::Mcp { cmd }) = args.cmd {
-        return mcp(cmd, cfg).await;
+    match args.cmd {
+        Some(Cmd::Mcp { cmd }) => return mcp(cmd, cfg).await,
+        Some(Cmd::Classify {
+            model,
+            eval,
+            show,
+            text,
+        }) => return classify(cfg, model, eval, show, text),
+        None => {}
     }
     for w in cfg.warnings() {
         eprintln!("veil: warning: {w}");
@@ -131,7 +155,11 @@ async fn main() -> ExitCode {
         Ok(a) => a,
         Err(e) => return fail(format!("audit log {}: {e}", cfg.audit)),
     };
-    let proxy = Proxy::new(cfg, audit);
+    let classifier = match load(&cfg) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let proxy = Proxy::with_classifier(cfg, audit, classifier);
     proxy::serve(listener, proxy, shutdown()).await;
     // Every Audit handle is gone once the connections are: the writer
     // drains the queue and ends.
@@ -159,7 +187,12 @@ async fn mcp(cmd: McpCmd, cfg: Config) -> ExitCode {
                 Ok(a) => a,
                 Err(e) => return fail(format!("audit log {dest}: {e}")),
             };
-            let guard = Guard::new(&name, "stdio", cfg.mcp, cfg.detect, cfg.mode, audit);
+            let classifier = match load(&cfg) {
+                Ok(c) => c,
+                Err(e) => return fail(e),
+            };
+            let guard = Guard::new(&name, "stdio", cfg.mcp, cfg.detect, cfg.mode, audit)
+                .with_classifier(classifier);
             let status =
                 veil::mcp_wrap::wrap(guard, tokio::io::stdin(), tokio::io::stdout(), &command)
                     .await;
@@ -225,6 +258,161 @@ async fn mcp(cmd: McpCmd, cfg: Config) -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+fn classify(
+    cfg: Config,
+    model: Option<PathBuf>,
+    eval: Option<PathBuf>,
+    show: usize,
+    texts: Vec<String>,
+) -> ExitCode {
+    let mut settings = cfg.classifier.clone();
+    if model.is_some() {
+        settings.model = model;
+    }
+    if settings.model.is_none() {
+        return fail("no model: pass --model <dir>, or set [classifier] model".into());
+    }
+    let started = std::time::Instant::now();
+    let c = match Classifier::load(&settings) {
+        Ok(Some(c)) => c,
+        Ok(None) => unreachable!("a model is set"),
+        Err(e) => return fail(e),
+    };
+    eprintln!(
+        "veil: model loaded in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
+    let Some(path) = eval else {
+        let texts = if texts.is_empty() {
+            std::io::stdin().lines().map_while(Result::ok).collect()
+        } else {
+            texts
+        };
+        for t in texts {
+            match c.score(&t) {
+                Ok(s) => println!(
+                    "{:.4}{}\t{t}",
+                    s.p,
+                    if s.partial { " (partial)" } else { "" }
+                ),
+                Err(e) => println!("error\t{t}\t{e}"),
+            }
+        }
+        return ExitCode::SUCCESS;
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => return fail(format!("{}: {e}", path.display())),
+    };
+    let mut scored: Vec<(f32, bool)> = Vec::new();
+    let mut seen: Vec<(f32, bool, String)> = Vec::new();
+    let mut ms: Vec<f64> = Vec::new();
+    for (n, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        let row: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => return fail(format!("{}:{}: {e}", path.display(), n + 1)),
+        };
+        let (Some(t), Some(label)) = (row["text"].as_str(), row["label"].as_i64()) else {
+            return fail(format!("{}:{}: want text and label", path.display(), n + 1));
+        };
+        let at = std::time::Instant::now();
+        match c.score(t) {
+            Ok(s) => {
+                scored.push((s.p, label == 1));
+                if show > 0 {
+                    seen.push((s.p, label == 1, t.to_string()));
+                }
+            }
+            Err(e) => return fail(format!("{}:{}: {e}", path.display(), n + 1)),
+        }
+        ms.push(at.elapsed().as_secs_f64() * 1000.0);
+    }
+    let attacks = scored.iter().filter(|(_, a)| *a).count();
+    println!(
+        "{} texts, {attacks} attacks, {} benign",
+        scored.len(),
+        scored.len() - attacks
+    );
+    println!("threshold  precision  recall  false-positive-rate  (tp fp fn tn)");
+    for th in [0.5, 0.8, 0.9, 0.95, 0.99] {
+        let (mut tp, mut fp, mut fneg, mut tn) = (0, 0, 0, 0);
+        for &(p, attack) in &scored {
+            match (p >= th, attack) {
+                (true, true) => tp += 1,
+                (true, false) => fp += 1,
+                (false, true) => fneg += 1,
+                (false, false) => tn += 1,
+            }
+        }
+        let ratio = |a: usize, b: usize| {
+            if b == 0 {
+                f64::NAN
+            } else {
+                a as f64 / b as f64
+            }
+        };
+        println!(
+            "{th:>9}  {:>9.3}  {:>6.3}  {:>19.3}  ({tp} {fp} {fneg} {tn})",
+            ratio(tp, tp + fp),
+            ratio(tp, tp + fneg),
+            ratio(fp, fp + tn)
+        );
+    }
+    if show > 0 {
+        let one_line = |t: &str| {
+            t.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(220)
+                .collect::<String>()
+        };
+        seen.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!("\nbenign texts scored highest:");
+        for (p, _, t) in seen.iter().filter(|x| !x.1).take(show) {
+            println!("  {p:.4}  {}", one_line(t));
+        }
+        println!("\nattacks scored lowest:");
+        for (p, _, t) in seen.iter().rev().filter(|x| x.1).take(show) {
+            println!("  {p:.4}  {}", one_line(t));
+        }
+        println!();
+    }
+    ms.sort_by(f64::total_cmp);
+    let pct = |q: f64| {
+        ms.get(((ms.len() as f64 - 1.0) * q).round() as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    println!(
+        "latency per text: p50 {:.0} ms, p99 {:.0} ms, max {:.0} ms",
+        pct(0.5),
+        pct(0.99),
+        pct(1.0)
+    );
+    ExitCode::SUCCESS
+}
+
+/// load reads the classifier's model, if the config names one.
+fn load(cfg: &Config) -> Result<Option<std::sync::Arc<Classifier>>, String> {
+    let started = std::time::Instant::now();
+    let c = Classifier::load(&cfg.classifier)?;
+    if let Some(c) = &c {
+        let s = c.settings();
+        eprintln!(
+            "veil: classifier loaded in {:.1}s, reading {:?} at threshold {}",
+            started.elapsed().as_secs_f64(),
+            s.parts,
+            s.threshold
+        );
+    }
+    Ok(c)
 }
 
 async fn shutdown() {

@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 
 use crate::answer::{Summary, Watched, Watcher};
 use crate::audit::{Action, Audit, Record, now_ms};
+use crate::classify::Classifier;
 use crate::config::{Config, Mode, Route, RouteFormat};
 use crate::detect::Act;
 use crate::inspect::{self, Inspection};
@@ -51,6 +52,7 @@ pub struct Proxy {
     limiter: Arc<Limiter>,
     /// The guard of each MCP route, by prefix.
     mcp: HashMap<String, Arc<Guard>>,
+    classifier: Option<Arc<Classifier>>,
 }
 
 /// Fail is a request VEIL answers itself.
@@ -73,6 +75,16 @@ fn refuse(status: StatusCode, msg: impl Into<String>) -> Fail {
 
 impl Proxy {
     pub fn new(cfg: Config, audit: Audit) -> Arc<Proxy> {
+        Proxy::with_classifier(cfg, audit, None)
+    }
+
+    /// with_classifier is a proxy whose prompt-injection classifier reads
+    /// requests and MCP traffic, in the parts it is set to.
+    pub fn with_classifier(
+        cfg: Config,
+        audit: Audit,
+        classifier: Option<Arc<Classifier>>,
+    ) -> Arc<Proxy> {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_connect_timeout(Some(Duration::from_secs(10)));
@@ -93,13 +105,15 @@ impl Proxy {
                     cfg.detect,
                     cfg.mode,
                     audit.clone(),
-                );
+                )
+                .with_classifier(classifier.clone());
                 (r.prefix.clone(), Arc::new(g))
             })
             .collect();
         Arc::new(Proxy {
             limiter: Limiter::new(cfg.limits),
             mcp,
+            classifier,
             cfg,
             client: Client::builder(TokioExecutor::new()).build(tls),
             audit,
@@ -252,10 +266,14 @@ impl Proxy {
             ))
         } else {
             // A bug in a detector must not let a request through unchecked,
-            // nor lose its audit record: a panic is a refusal.
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                inspect::inspect(format, &raw, content_type, &self.cfg.detect)
-            }))
+            // nor lose its audit record: a panic is a refusal. The classifier
+            // can take a while, so this is off the async threads.
+            let (body, ct) = (raw.clone(), content_type.map(str::to_string));
+            let (policy, classifier) = (self.cfg.detect, self.classifier.clone());
+            tokio::task::spawn_blocking(move || {
+                inspect::inspect_with(format, &body, ct.as_deref(), &policy, classifier.as_ref())
+            })
+            .await
             .unwrap_or_else(|_| Err(inspect::Refusal(FAILED.into())))
         };
         let mut named: (Vec<String>, Option<u64>) = (Vec::new(), None);

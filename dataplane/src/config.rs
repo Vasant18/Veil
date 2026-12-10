@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use std::path::PathBuf;
 
+use crate::classify::Settings;
 use crate::detect::Policy;
 use crate::inspect::Format;
 use crate::limits::Limits;
@@ -121,6 +122,8 @@ struct File {
     #[serde(default)]
     mcp: McpFile,
     #[serde(default)]
+    classifier: crate::classify::Settings,
+    #[serde(default)]
     routes: Vec<RouteFile>,
 }
 
@@ -168,6 +171,7 @@ pub struct Config {
     /// allows any.
     pub allow_models: Vec<String>,
     pub mcp: McpConfig,
+    pub classifier: crate::classify::Settings,
     pub routes: Vec<Route>,
 }
 
@@ -189,6 +193,15 @@ impl Config {
             detect: f.detect,
             limits: f.limits,
             allow_models: f.allow_models,
+            classifier: Settings {
+                model: f
+                    .classifier
+                    .model
+                    .as_ref()
+                    .and_then(|p| p.to_str())
+                    .map(home),
+                ..f.classifier.clone()
+            },
             mcp: McpConfig {
                 pins: f
                     .mcp

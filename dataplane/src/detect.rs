@@ -9,14 +9,20 @@
 //!   - entropy: long random-looking strings that match no known format,
 //!     the keys nobody wrote a pattern for
 //!
+//! A fifth, classifier, is the prompt-injection model's verdict on a whole
+//! string (see classify.rs), for the parts it is set to read.
+//!
 //! Every rule runs over the same text. Where two hits overlap the higher
 //! category wins (secret, then pii, then entropy), so a key is not counted
 //! twice.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+use crate::classify::{Classifier, Verdict};
+use crate::inspect::Part;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,8 +31,10 @@ pub enum Category {
     Pii,
     Entropy,
     /// Text that tries to steer the model: instruction-like phrases, and
-    /// characters a person cannot see. Heuristics; the classifier comes later.
+    /// characters a person cannot see. Heuristics.
     Injection,
+    /// The prompt-injection model's verdict on a whole string.
+    Classifier,
 }
 
 /// What to do with a hit.
@@ -47,6 +55,7 @@ pub struct Policy {
     pub pii: Act,
     pub entropy: Act,
     pub injection: Act,
+    pub classifier: Act,
 }
 
 impl Default for Policy {
@@ -59,6 +68,7 @@ impl Default for Policy {
             pii: Act::Log,
             entropy: Act::Log,
             injection: Act::Log,
+            classifier: Act::Log,
         }
     }
 }
@@ -70,6 +80,7 @@ impl Policy {
             Category::Pii => self.pii,
             Category::Entropy => self.entropy,
             Category::Injection => self.injection,
+            Category::Classifier => self.classifier,
         }
     }
 
@@ -79,6 +90,7 @@ impl Policy {
         pii: Act::Redact,
         entropy: Act::Redact,
         injection: Act::Redact,
+        classifier: Act::Redact,
     };
 }
 
@@ -102,6 +114,9 @@ struct Rule {
 
 pub const PRIVATE_KEY: &str = "private_key";
 pub const INVISIBLE: &str = "invisible_text";
+pub const PROMPT_INJECTION: &str = "prompt_injection";
+/// The classifier could not score a string: it counts as flagged.
+pub const CLASSIFIER_FAILED: &str = "classifier_failed";
 
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     use Category::*;
@@ -407,14 +422,50 @@ pub fn key_end(text: &str) -> Option<usize> {
 pub struct Scanner {
     policy: Policy,
     in_key: bool,
+    classifier: Option<Arc<Classifier>>,
 }
 
 impl Scanner {
     pub fn new(policy: Policy) -> Self {
+        Scanner::with_classifier(policy, None)
+    }
+
+    pub fn with_classifier(policy: Policy, classifier: Option<Arc<Classifier>>) -> Self {
         Scanner {
             policy,
             in_key: false,
+            classifier,
         }
+    }
+
+    /// next_in scans one string that is part to the model: the rules, then
+    /// the classifier if it reads that part. A flagged string set to redact
+    /// is withheld whole.
+    pub fn next_in(&mut self, text: &str, part: Part) -> (Option<String>, Vec<Hit>) {
+        let (mut clean, mut hits) = self.next(text);
+        let Some(c) = self.classifier.as_ref().filter(|c| c.reads(part)) else {
+            return (clean, hits);
+        };
+        if self.policy.classifier == Act::Off {
+            return (clean, hits);
+        }
+        let kind = match c.check(text) {
+            Verdict::Clean => return (clean, hits),
+            Verdict::Flagged { .. } => PROMPT_INJECTION,
+            Verdict::Failed(_) => CLASSIFIER_FAILED,
+        };
+        // Not merged with the rules' hits: a span over the whole string
+        // would carry a redaction from one of them to all of it.
+        hits.push(Hit {
+            kind,
+            category: Category::Classifier,
+            start: 0,
+            end: text.len(),
+        });
+        if self.policy.classifier == Act::Redact {
+            clean = Some(marker(kind));
+        }
+        (clean, hits)
     }
 
     /// next scans one string: the redacted text (None if unchanged) and
@@ -673,6 +724,7 @@ pub(crate) mod tests {
             pii: Act::Redact,
             entropy: Act::Log,
             injection: Act::Log,
+            classifier: Act::Log,
         };
         let hits = vec![
             Hit {
@@ -816,6 +868,7 @@ pub(crate) mod tests {
             pii: Act::Redact,
             entropy: Act::Off,
             injection: Act::Off,
+            classifier: Act::Off,
         };
         assert_eq!(
             apply(&text, &find(&text, &off), &off).unwrap(),

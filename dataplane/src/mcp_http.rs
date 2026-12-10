@@ -6,6 +6,7 @@
 //! notifications of its own, then the answer. Every event goes through the
 //! Guard on its own.
 
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -264,12 +265,21 @@ impl Events {
     }
 }
 
+/// What a blocking thread hands back: the events, so the next chunk can go
+/// on, what to send, and whether the stream is over.
+type Work = tokio::task::JoinHandle<(Events, Result<Vec<u8>, String>, bool)>;
+
 pin_project! {
-    /// EventBody is an MCP event stream with every event checked.
+    /// EventBody is an MCP event stream with every event checked. Checking
+    /// can mean running the classifier, so it happens on a blocking thread,
+    /// one chunk at a time, in order.
     pub struct EventBody<B> {
         #[pin]
         inner: B,
-        events: Events,
+        events: Option<Events>,
+        work: Option<Work>,
+        guard: Arc<Guard>,
+        id: Value,
         over: bool,
     }
 }
@@ -278,7 +288,10 @@ impl<B> EventBody<B> {
     pub fn new(inner: B, events: Events) -> Self {
         EventBody {
             inner,
-            events,
+            guard: events.guard.clone(),
+            id: events.call.as_ref().map_or(Value::Null, |c| c.id.clone()),
+            events: Some(events),
+            work: None,
             over: false,
         }
     }
@@ -297,41 +310,61 @@ where
     ) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
         let mut this = self.project();
         loop {
+            if let Some(work) = this.work.as_mut() {
+                let done = match Pin::new(work).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(done) => done,
+                };
+                *this.work = None;
+                let out = match done {
+                    Ok((events, out, end)) => {
+                        *this.events = Some(events);
+                        *this.over |= end;
+                        out
+                    }
+                    Err(e) => Err(format!("checking the stream failed: {e}")),
+                };
+                match out {
+                    Ok(out) if out.is_empty() => continue,
+                    Ok(out) => return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out))))),
+                    Err(msg) => {
+                        // The stream cannot be checked past this point: it ends here.
+                        *this.over = true;
+                        this.guard.failed("to_agent", "", msg.clone());
+                        let err = serde_json::json!({"jsonrpc": "2.0", "id": this.id, "error": {"code": -32603, "message": format!("veil: {msg}")}});
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(format!(
+                            "data: {err}\n\n"
+                        ))))));
+                    }
+                }
+            }
             if *this.over {
                 return Poll::Ready(None);
             }
+            let Some(mut events) = this.events.take() else {
+                return Poll::Ready(None);
+            };
             match this.inner.as_mut().poll_frame(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    *this.events = Some(events);
+                    return Poll::Pending;
+                }
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
                 Poll::Ready(None) => {
-                    *this.over = true;
-                    let rest = this.events.finish();
-                    if !rest.is_empty() {
-                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(rest)))));
-                    }
+                    *this.work = Some(tokio::task::spawn_blocking(move || {
+                        let out = events.finish();
+                        (events, Ok(out), true)
+                    }));
                 }
                 Poll::Ready(Some(Ok(frame))) => {
                     let Ok(data) = frame.into_data() else {
+                        *this.events = Some(events);
                         continue; // trailers carry nothing the model reads
                     };
-                    match this.events.feed(&data) {
-                        Ok(out) if out.is_empty() => continue,
-                        Ok(out) => return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out))))),
-                        Err(msg) => {
-                            // The stream cannot be checked past this point: it ends here.
-                            *this.over = true;
-                            let id = this
-                                .events
-                                .call
-                                .as_ref()
-                                .map_or(Value::Null, |c| c.id.clone());
-                            this.events.guard.failed("to_agent", "", msg.clone());
-                            let err = serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": format!("veil: {msg}")}});
-                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from(format!(
-                                "data: {err}\n\n"
-                            ))))));
-                        }
-                    }
+                    *this.work = Some(tokio::task::spawn_blocking(move || {
+                        let out = events.feed(&data);
+                        (events, out, false)
+                    }));
                 }
             }
         }

@@ -15,14 +15,22 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["server", "client", "http1"] }
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["ring", "webpki-roots", "http1", "tls12", "logging"] }
 hyper-util = { version = "0.1.22", features = ["tokio", "server", "client-legacy", "http1", "server-graceful"] }
+# rc.13: the last that builds on rustc 1.88.
+ort = { version = "=2.0.0-rc.13", optional = true, default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native"] }
 pin-project-lite = "0.2.19"
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }
 sha2 = "0.11.3"
 tokio = { version = "1.54.1", features = ["full"] }
+tokenizers = { version = "0.22.2", optional = true, default-features = false, features = ["fancy-regex"] }
 toml = "1.2.3"
 uuid = { version = "1.29.3", features = ["v7"] }
+
+[features]
+# The prompt-injection classifier, on ONNX Runtime: its binaries are fetched
+# at build time, and a model is needed to run it (see the README).
+ml = ["dep:ort", "dep:tokenizers"]
 
 [dev-dependencies]
 http-body-util = { version = "0.1.5", features = ["channel"] }
