@@ -41,6 +41,10 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Summary is what VEIL saw in one answer.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Summary {
@@ -53,6 +57,10 @@ pub struct Summary {
     pub tool_calls: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<Found>,
+    /// Findings redacted out of the answer before the agent saw it
+    /// (enforce mode). The findings above are what the model wrote.
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub redacted: usize,
     pub bytes: u64,
     /// The answer arrived in full, as far as VEIL could tell.
     pub complete: bool,

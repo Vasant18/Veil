@@ -6,5 +6,7 @@ pub mod answer;
 pub mod audit;
 pub mod config;
 pub mod detect;
+pub mod holdback;
 pub mod inspect;
 pub mod proxy;
+pub mod rewrite;

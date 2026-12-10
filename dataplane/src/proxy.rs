@@ -21,7 +21,9 @@ use tokio::net::TcpListener;
 use crate::answer::{Watched, Watcher};
 use crate::audit::{Action, Audit, Record, now_ms};
 use crate::config::{Config, Mode, Route};
+use crate::detect::Act;
 use crate::inspect::{self, Inspection};
+use crate::rewrite::{self, MAX_REPLY, Rewritten};
 
 /// Requests bigger than this are refused, so one call cannot exhaust memory.
 pub const MAX_BODY: usize = 10 << 20;
@@ -180,7 +182,16 @@ impl Proxy {
                 "the request body is compressed, and VEIL reads only plain bodies".into(),
             ))
         } else {
-            inspect::inspect(format, &raw, content_type, &self.cfg.detect)
+            // A bug in a detector must not let a request through unchecked,
+            // nor lose its audit record: a panic is a refusal.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                inspect::inspect(format, &raw, content_type, &self.cfg.detect)
+            }))
+            .unwrap_or_else(|_| {
+                Err(inspect::Refusal(
+                    "VEIL failed while checking this request".into(),
+                ))
+            })
         };
         let send = match checked {
             Ok(Inspection {
@@ -245,24 +256,80 @@ impl Proxy {
         rec.upstream_ms = Some(start.elapsed().as_millis() as u64);
         rec.status = Some(resp.status().as_u16());
 
-        // The answer goes through frame by frame, unchanged. A copy is
-        // decoded on the side, and the record is written when it ends.
         let (mut rparts, rbody) = resp.into_parts();
         let content_type = rparts
             .headers
             .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok());
-        let watcher = Watcher::new(format, content_type, self.cfg.detect);
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let watcher = Watcher::new(format, Some(&content_type), self.cfg.detect);
         strip_hop_by_hop(&mut rparts.headers);
         rparts.headers.append(header::VIA, VIA);
         let audit = self.audit.clone();
         let mut rec = rec.clone();
-        let body = Watched::new(rbody, watcher, move |summary| {
+        let done = move |summary| {
             rec.answer = Some(summary);
             rec.duration_ms = start.elapsed().as_millis() as u64;
             audit.log(rec);
-        });
-        Ok(Response::from_parts(rparts, body.boxed()))
+        };
+
+        let policy = self.cfg.detect;
+        let redacts = [policy.secrets, policy.pii, policy.entropy].contains(&Act::Redact);
+        match format {
+            // Enforce mode, a known API: the answer is rewritten so a secret
+            // the model writes never reaches the agent.
+            Some(format)
+                if !monitor && redacts && content_type.starts_with("text/event-stream") =>
+            {
+                rparts.headers.remove(header::CONTENT_LENGTH);
+                let body = Rewritten::new(rbody, format, policy, watcher, done);
+                Ok(Response::from_parts(rparts, body.boxed()))
+            }
+            Some(format) if !monitor && redacts && content_type.contains("json") => {
+                let mut watcher = watcher;
+                let raw = match Limited::new(rbody, MAX_REPLY).collect().await {
+                    Ok(b) => b.to_bytes(),
+                    Err(e) => {
+                        let msg = format!(
+                            "the answer could not be read whole to check it (limit {} MiB): {e}",
+                            MAX_REPLY >> 20
+                        );
+                        watcher.feed(b"");
+                        done(watcher.end(false, Some(msg.clone())));
+                        return Err(Fail {
+                            status: StatusCode::BAD_GATEWAY,
+                            msg,
+                            refused: true,
+                        });
+                    }
+                };
+                watcher.feed(&raw);
+                let mut summary = watcher.end(true, None);
+                let body = match rewrite::redact_reply(format, &raw, &policy) {
+                    Some((clean, hits)) if !hits.is_empty() => {
+                        summary.redacted = hits.len();
+                        Bytes::from(clean)
+                    }
+                    _ => raw,
+                };
+                done(summary);
+                rparts
+                    .headers
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+                Ok(Response::from_parts(
+                    rparts,
+                    Full::new(body).map_err(|never| match never {}).boxed(),
+                ))
+            }
+            // Otherwise the answer goes through frame by frame, unchanged.
+            // A copy is decoded on the side, and the record is written when
+            // it ends.
+            _ => {
+                let body = Watched::new(rbody, watcher, done);
+                Ok(Response::from_parts(rparts, body.boxed()))
+            }
+        }
     }
 }
 

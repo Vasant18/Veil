@@ -315,9 +315,14 @@ fn anthropic_stream() -> Vec<String> {
 
 #[tokio::test]
 async fn a_stream_passes_through_as_it_comes_and_is_summarised() {
+    // Monitor mode: the stream is the API's, byte for byte.
     let (release, wait) = oneshot::channel();
     let api = fake_api(vec![Reply::Stream(anthropic_stream(), Some(wait))]).await;
-    let v = veil(&route("/", &api.url, "auto")).await;
+    let v = veil(&format!(
+        "mode = \"monitor\"\n{}",
+        route("/", &api.url, "auto")
+    ))
+    .await;
     let resp = client()
         .request(post(
             &format!("{}/v1/messages", v.url),
@@ -476,7 +481,11 @@ async fn an_agent_that_leaves_mid_stream_is_logged_as_incomplete() {
 async fn shutdown_lets_answers_in_flight_finish() {
     let (release, wait) = oneshot::channel();
     let api = fake_api(vec![Reply::Stream(anthropic_stream(), Some(wait))]).await;
-    let mut v = veil(&route("/", &api.url, "auto")).await;
+    let mut v = veil(&format!(
+        "mode = \"monitor\"\n{}",
+        route("/", &api.url, "auto")
+    ))
+    .await;
     let resp = client()
         .request(post(
             &format!("{}/v1/messages", v.url),
@@ -504,4 +513,88 @@ async fn shutdown_lets_answers_in_flight_finish() {
         .await
         .expect("serve did not return after the drain")
         .unwrap();
+}
+
+/// text_of reassembles the text an agent would show from an Anthropic stream.
+fn text_of(stream: &[u8]) -> String {
+    String::from_utf8_lossy(stream)
+        .split("\n\n")
+        .filter_map(|ev| ev.lines().find_map(|l| l.strip_prefix("data: ")))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|v| v["delta"]["text"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn enforce_redacts_a_secret_the_model_streams() {
+    let k = aws();
+    let (a, b) = k.split_at(10);
+    let delta = |t: &str| {
+        format!(
+            "event: content_block_delta\ndata: {}\n\n",
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":t}})
+        )
+    };
+    let events = vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n".to_string(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n".to_string(),
+        delta(&format!("Here is the key from the config file: {a}")),
+        delta(&format!("{b}. Rotate it soon, it has been in the repository for a long while now.")),
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":30}}\n\n".to_string(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+    ];
+    let api = fake_api(vec![Reply::Stream(events, None)]).await;
+    let v = veil(&route("/", &api.url, "auto")).await;
+    let resp = client()
+        .request(post(
+            &format!("{}/v1/messages", v.url),
+            r#"{"stream":true,"messages":[]}"#,
+        ))
+        .await
+        .unwrap();
+    assert!(resp.headers().get("content-length").is_none());
+    let got = resp.into_body().collect().await.unwrap().to_bytes();
+    let got_text = String::from_utf8_lossy(&got);
+    assert!(
+        !got_text.contains(&k),
+        "the key reached the agent:\n{got_text}"
+    );
+    assert_eq!(
+        text_of(&got),
+        "Here is the key from the config file: [REDACTED:aws_access_key]. Rotate it soon, it has been in the repository for a long while now."
+    );
+    let a = &v.records(1).await[0]["answer"];
+    assert_eq!(
+        (a["redacted"].as_u64(), a["complete"].as_bool()),
+        (Some(1), Some(true))
+    );
+    assert_eq!(
+        a["findings"][0]["kind"], "aws_access_key",
+        "the log records what the model wrote"
+    );
+}
+
+#[tokio::test]
+async fn enforce_redacts_a_whole_json_answer() {
+    let reply = format!(
+        r#"{{"model":"claude-opus-5","stop_reason":"end_turn","content":[{{"type":"text","text":"key {}"}}],"usage":{{"input_tokens":3,"output_tokens":2}}}}"#,
+        aws()
+    );
+    let api = fake_api(vec![Reply::Json(reply)]).await;
+    let v = veil(&route("/", &api.url, "auto")).await;
+    let resp = client()
+        .request(post(&format!("{}/v1/messages", v.url), "{}"))
+        .await
+        .unwrap();
+    let len: usize = resp.headers()["content-length"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(len, body.len());
+    let out: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(out["content"][0]["text"], "key [REDACTED:aws_access_key]");
+    assert_eq!(v.records(1).await[0]["answer"]["redacted"], 1);
 }
