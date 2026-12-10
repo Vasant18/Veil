@@ -682,14 +682,26 @@ impl Proxy {
                 Full::new(body).map_err(|never| match never {}).boxed(),
             );
         }
-        // An accepted notification has no body. Anything else that succeeded
-        // is something VEIL cannot read, so in enforce mode it is not passed on.
-        let empty = rparts
-            .headers
-            .get(header::CONTENT_LENGTH)
-            .is_some_and(|v| v.as_bytes() == b"0")
-            || matches!(rparts.status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT);
-        if rparts.status.is_success() && !empty && !monitor {
+        if monitor {
+            return Response::from_parts(rparts, rbody.boxed());
+        }
+        // Not JSON-RPC: an accepted notification (no body), an error page, a
+        // redirect. Whatever its status, the body is read: what has none goes
+        // on empty, an answer that should have been JSON-RPC is refused, and
+        // the rest goes on checked, with its status and headers, which an
+        // agent needs (WWW-Authenticate starts its sign-in).
+        let raw = match Limited::new(rbody, MAX_REPLY).collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => {
+                return rpc_fail(
+                    &guard,
+                    StatusCode::BAD_GATEWAY,
+                    &id,
+                    format!("the answer could not be read whole to check it: {e}"),
+                );
+            }
+        };
+        if rparts.status.is_success() && !raw.is_empty() {
             return rpc_fail(
                 &guard,
                 StatusCode::BAD_GATEWAY,
@@ -697,7 +709,26 @@ impl Proxy {
                 format!("the MCP server answered with {content_type:?}, which VEIL does not read"),
             );
         }
-        Response::from_parts(rparts, rbody.boxed())
+        let body = if raw.is_empty()
+            || matches!(
+                rparts.status,
+                StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+            ) {
+            Bytes::new()
+        } else {
+            Bytes::from(mcp_http::scrub_text(&guard, &raw))
+        };
+        if body.is_empty() {
+            rparts.headers.remove(header::CONTENT_LENGTH);
+        } else {
+            rparts
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+        }
+        Response::from_parts(
+            rparts,
+            Full::new(body).map_err(|never| match never {}).boxed(),
+        )
     }
 }
 
