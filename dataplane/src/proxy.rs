@@ -1,0 +1,355 @@
+//! The proxy: route, inspect, forward, watch the answer, audit.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode, Uri};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
+use tokio::net::TcpListener;
+
+use crate::answer::{Watched, Watcher};
+use crate::audit::{Action, Audit, Record, now_ms};
+use crate::config::{Config, Mode, Route};
+use crate::inspect::{self, Inspection};
+
+/// Requests bigger than this are refused, so one call cannot exhaust memory.
+pub const MAX_BODY: usize = 10 << 20;
+/// How long in-flight answers get to finish after a shutdown signal.
+pub const DRAIN: Duration = Duration::from_secs(30);
+
+type Body = BoxBody<Bytes, hyper::Error>;
+type Upstream = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+/// A proxy names itself in Via on what it forwards (RFC 9110).
+const VIA: HeaderValue = HeaderValue::from_static("1.1 veil");
+const REQUEST_ID: HeaderName = HeaderName::from_static("x-veil-request-id");
+
+pub struct Proxy {
+    cfg: Config,
+    client: Upstream,
+    audit: Audit,
+}
+
+/// Fail is a request VEIL answers itself.
+struct Fail {
+    status: StatusCode,
+    msg: String,
+    /// The request was refused, not just failed upstream.
+    refused: bool,
+}
+
+fn refuse(status: StatusCode, msg: impl Into<String>) -> Fail {
+    Fail {
+        status,
+        msg: msg.into(),
+        refused: true,
+    }
+}
+
+impl Proxy {
+    pub fn new(cfg: Config, audit: Audit) -> Arc<Proxy> {
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(Duration::from_secs(10)));
+        let tls = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http);
+        Arc::new(Proxy {
+            cfg,
+            client: Client::builder(TokioExecutor::new()).build(tls),
+            audit,
+        })
+    }
+
+    async fn handle(&self, req: Request<Incoming>) -> Response<Body> {
+        let start = Instant::now();
+        let mut rec = Record {
+            ts_ms: now_ms(),
+            id: uuid::Uuid::now_v7().to_string(),
+            route: None,
+            format: None,
+            method: req.method().to_string(),
+            // Never the query string: keys are sometimes passed in it.
+            path: req.uri().path().to_string(),
+            mode: self.cfg.mode,
+            action: Action::Forwarded,
+            model: None,
+            stream: false,
+            tools_offered: 0,
+            findings: Vec::new(),
+            status: None,
+            answer: None,
+            upstream_ms: None,
+            duration_ms: 0,
+            note: None,
+            audit_dropped: 0,
+        };
+        let id = HeaderValue::from_str(&rec.id).expect("a uuid is a valid header value");
+        match self.forward(req, &mut rec, start).await {
+            Ok(mut resp) => {
+                resp.headers_mut().insert(REQUEST_ID, id);
+                resp
+            }
+            Err(f) => {
+                if f.refused {
+                    rec.action = Action::Refused;
+                }
+                rec.status = Some(f.status.as_u16());
+                rec.note = Some(f.msg.clone());
+                rec.duration_ms = start.elapsed().as_millis() as u64;
+                self.audit.log(rec);
+                eprintln!("veil: {}: {}", f.status, f.msg);
+                // Shaped so both the Anthropic and the OpenAI SDKs can read it.
+                let kind = if f.refused {
+                    "veil_refused"
+                } else {
+                    "veil_upstream_error"
+                };
+                let body = serde_json::json!({"type": "error", "error": {"type": kind, "message": format!("veil: {}", f.msg)}});
+                let mut resp = Response::new(
+                    Full::new(Bytes::from(body.to_string()))
+                        .map_err(|never| match never {})
+                        .boxed(),
+                );
+                *resp.status_mut() = f.status;
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                resp.headers_mut().insert(REQUEST_ID, id);
+                resp
+            }
+        }
+    }
+
+    async fn forward(
+        &self,
+        req: Request<Incoming>,
+        rec: &mut Record,
+        start: Instant,
+    ) -> Result<Response<Body>, Fail> {
+        let (mut parts, body) = req.into_parts();
+        let (route, path) = self
+            .cfg
+            .route(parts.uri.path())
+            .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no route for this path"))?;
+        let format = route.format_for(&path);
+        rec.route = Some(route.prefix.clone());
+        rec.format = format;
+        let monitor = self.cfg.mode == Mode::Monitor;
+
+        // The whole body is read before anything is sent: a secret split
+        // across two network reads is still one secret.
+        let raw = Limited::new(body, MAX_BODY)
+            .collect()
+            .await
+            .map_err(|e| {
+                refuse(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "cannot read the request body (limit {} MiB): {e}",
+                        MAX_BODY >> 20
+                    ),
+                )
+            })?
+            .to_bytes();
+
+        let encoded = parts
+            .headers
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+        let content_type = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        let checked = if encoded {
+            Err(inspect::Refusal(
+                "the request body is compressed, and VEIL reads only plain bodies".into(),
+            ))
+        } else {
+            inspect::inspect(format, &raw, content_type)
+        };
+        let send = match checked {
+            Ok(Inspection {
+                model,
+                stream,
+                tools_offered,
+                findings,
+                enforced,
+            }) => {
+                rec.model = model;
+                rec.stream = stream;
+                rec.tools_offered = tools_offered;
+                let found = !findings.is_empty();
+                if found {
+                    let kinds: Vec<_> = findings
+                        .iter()
+                        .map(|f| format!("{} in {:?}", f.kind, f.part))
+                        .collect();
+                    eprintln!(
+                        "veil: {} {}: found {}",
+                        if monitor { "would redact" } else { "redacted" },
+                        rec.path,
+                        kinds.join(", ")
+                    );
+                }
+                rec.findings = findings;
+                rec.action = match (monitor, found) {
+                    (_, false) => Action::Forwarded,
+                    (false, true) => Action::Redacted,
+                    (true, true) => Action::WouldRedact,
+                };
+                match (monitor, enforced) {
+                    (false, Some(body)) => Bytes::from(body),
+                    _ => raw,
+                }
+            }
+            Err(inspect::Refusal(msg)) if monitor => {
+                rec.action = Action::WouldRefuse;
+                rec.note = Some(msg);
+                raw
+            }
+            Err(inspect::Refusal(msg)) => return Err(refuse(StatusCode::BAD_REQUEST, msg)),
+        };
+
+        parts.uri = target(route, &path, parts.uri.query())?;
+        strip_hop_by_hop(&mut parts.headers);
+        parts.headers.remove(header::HOST); // the client sets it from the new URI
+        parts.headers.remove(header::CONTENT_LENGTH); // the body may have changed
+        // Ask for a plain answer: a compressed one could not be read.
+        parts.headers.remove(header::ACCEPT_ENCODING);
+        parts.headers.append(header::VIA, VIA);
+
+        let resp = self
+            .client
+            .request(Request::from_parts(parts, Full::new(send)))
+            .await
+            .map_err(|e| Fail {
+                status: StatusCode::BAD_GATEWAY,
+                msg: format!("the upstream did not answer: {e}"),
+                refused: false,
+            })?;
+        rec.upstream_ms = Some(start.elapsed().as_millis() as u64);
+        rec.status = Some(resp.status().as_u16());
+
+        // The answer goes through frame by frame, unchanged. A copy is
+        // decoded on the side, and the record is written when it ends.
+        let (mut rparts, rbody) = resp.into_parts();
+        let content_type = rparts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        let watcher = Watcher::new(format, content_type);
+        strip_hop_by_hop(&mut rparts.headers);
+        rparts.headers.append(header::VIA, VIA);
+        let audit = self.audit.clone();
+        let mut rec = rec.clone();
+        let body = Watched::new(rbody, watcher, move |summary| {
+            rec.answer = Some(summary);
+            rec.duration_ms = start.elapsed().as_millis() as u64;
+            audit.log(rec);
+        });
+        Ok(Response::from_parts(rparts, body.boxed()))
+    }
+}
+
+/// target puts the request's path under the upstream's own path, so an
+/// upstream like https://api.openai.com/v1 keeps its /v1.
+fn target(route: &Route, path: &str, query: Option<&str>) -> Result<Uri, Fail> {
+    let up = &route.upstream;
+    let base = up.path().trim_end_matches('/');
+    let q = query.map(|q| format!("?{q}")).unwrap_or_default();
+    format!(
+        "{}://{}{base}{path}{q}",
+        up.scheme_str().unwrap_or("https"),
+        up.authority().map_or("", |a| a.as_str())
+    )
+    .parse()
+    .map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("bad request path: {e}")))
+}
+
+/// Hop-by-hop headers describe one connection, not the message, so a proxy
+/// must not pass them on. Connection can name more of them.
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
+
+/// serve accepts connections until shutdown resolves, then gives in-flight
+/// answers up to DRAIN to finish.
+pub async fn serve(listener: TcpListener, proxy: Arc<Proxy>, shutdown: impl Future<Output = ()>) {
+    let graceful = GracefulShutdown::new();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(e) => {
+                        // Out of file descriptors, say: wait and keep serving.
+                        eprintln!("veil: accept: {e}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let proxy = proxy.clone();
+                let svc = service_fn(move |req| {
+                    let proxy = proxy.clone();
+                    async move { Ok::<_, Infallible>(proxy.handle(req).await) }
+                });
+                // A client that sends its headers a byte a minute is dropped.
+                let conn = hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(10))
+                    .serve_connection(TokioIo::new(stream), svc);
+                let conn = graceful.watch(conn);
+                tokio::spawn(async move {
+                    if let Err(e) = conn.await {
+                        eprintln!("veil: connection: {e}");
+                    }
+                });
+            }
+            () = &mut shutdown => break,
+        }
+    }
+    drop(listener);
+    tokio::select! {
+        () = graceful.shutdown() => {}
+        () = tokio::time::sleep(DRAIN) => eprintln!("veil: answers were still streaming {}s after shutdown began; closing them", DRAIN.as_secs()),
+    }
+}

@@ -1,0 +1,507 @@
+//! VEIL end to end: a fake model API on one port, VEIL on another, and a
+//! client talking to VEIL.
+
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::channel::Channel;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::{HeaderMap, Request, Response};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde_json::Value;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+fn aws() -> String {
+    format!("AKIA{}", "IOSFODNN7EXAMPLE")
+}
+
+#[derive(Clone, Default)]
+struct Seen {
+    path: String,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+/// What the fake API answers with. A stream sends its first event, waits
+/// for the release (if any), then sends the rest.
+enum Reply {
+    Json(String),
+    Stream(Vec<String>, Option<oneshot::Receiver<()>>),
+}
+
+struct Api {
+    url: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Api {
+    fn last(&self) -> Seen {
+        self.seen
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+async fn fake_api(replies: Vec<Reply>) -> Api {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let replies = Arc::new(Mutex::new(replies.into_iter()));
+    let s = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (seen, replies) = (s.clone(), replies.clone());
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                    let (seen, replies) = (seen.clone(), replies.clone());
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let body = body.collect().await.unwrap().to_bytes().to_vec();
+                        seen.lock().unwrap().push(Seen {
+                            path: parts.uri.to_string(),
+                            headers: parts.headers,
+                            body,
+                        });
+                        let reply = replies
+                            .lock()
+                            .unwrap()
+                            .next()
+                            .unwrap_or(Reply::Json("{}".into()));
+                        let (mut tx, chan) = Channel::<Bytes, Infallible>::new(8);
+                        let ct = match reply {
+                            Reply::Json(text) => {
+                                tokio::spawn(async move { tx.send_data(Bytes::from(text)).await });
+                                "application/json"
+                            }
+                            Reply::Stream(events, release) => {
+                                tokio::spawn(async move {
+                                    let mut events = events.into_iter();
+                                    if let Some(first) = events.next() {
+                                        let _ = tx.send_data(Bytes::from(first)).await;
+                                    }
+                                    if let Some(rx) = release {
+                                        let _ = rx.await;
+                                    }
+                                    for e in events {
+                                        let _ = tx.send_data(Bytes::from(e)).await;
+                                    }
+                                });
+                                "text/event-stream"
+                            }
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .header("content-type", ct)
+                                .body(chan)
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    Api { url, seen }
+}
+
+struct Veil {
+    url: String,
+    audit: PathBuf,
+    stop: Option<oneshot::Sender<()>>,
+    done: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl Veil {
+    /// records waits for the audit log to hold n lines and returns them.
+    async fn records(&self, n: usize) -> Vec<Value> {
+        for _ in 0..200 {
+            let text = std::fs::read_to_string(&self.audit).unwrap_or_default();
+            let lines: Vec<Value> = text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            if lines.len() >= n {
+                return lines;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "the audit log did not reach {n} records:\n{}",
+            std::fs::read_to_string(&self.audit).unwrap_or_default()
+        );
+    }
+
+    fn audit_text(&self) -> String {
+        std::fs::read_to_string(&self.audit).unwrap()
+    }
+}
+
+async fn veil(config: &str) -> Veil {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = dir.path().join("audit.jsonl");
+    let text = format!("audit = {:?}\n{config}", audit.to_str().unwrap());
+    let cfg = veil::config::Config::parse(&text).unwrap();
+    let (log, _writer) = veil::audit::Audit::start(&cfg.audit).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let proxy = veil::proxy::Proxy::new(cfg, log);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let done = tokio::spawn(veil::proxy::serve(listener, proxy, async move {
+        let _ = stopped.await;
+    }));
+    Veil {
+        url,
+        audit,
+        stop: Some(stop),
+        done,
+        _dir: dir,
+    }
+}
+
+fn route(prefix: &str, upstream: &str, format: &str) -> String {
+    format!("[[routes]]\nprefix = {prefix:?}\nupstream = {upstream:?}\nformat = {format:?}\n")
+}
+
+fn client() -> Client<HttpConnector, Full<Bytes>> {
+    Client::builder(TokioExecutor::new()).build_http()
+}
+
+fn post(url: &str, body: impl Into<Bytes>) -> Request<Full<Bytes>> {
+    Request::post(url)
+        .header("x-api-key", "test-key")
+        .header("content-type", "application/json")
+        .header("accept-encoding", "gzip, br")
+        .body(Full::new(body.into()))
+        .unwrap()
+}
+
+const ANSWER: &str = r#"{"model":"claude-opus-5","stop_reason":"end_turn","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":30,"output_tokens":4}}"#;
+
+fn ask_with_key() -> String {
+    format!(
+        r#"{{"model":"claude-opus-5","max_tokens":100,"messages":[{{"role":"user","content":"deploy with {}"}}]}}"#,
+        aws()
+    )
+}
+
+#[tokio::test]
+async fn enforce_redacts_and_audits() {
+    let api = fake_api(vec![Reply::Json(ANSWER.into())]).await;
+    let v = veil(&route("/", &api.url, "auto")).await;
+    let resp = client()
+        .request(post(
+            &format!("{}/v1/messages?key=in-the-query", v.url),
+            ask_with_key(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let id = resp.headers()["x-veil-request-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), ANSWER);
+
+    let up = api.last();
+    let body = String::from_utf8(up.body).unwrap();
+    assert!(
+        body.contains("deploy with [REDACTED:aws_access_key]") && !body.contains(&aws()),
+        "{body}"
+    );
+    assert_eq!(up.path, "/v1/messages?key=in-the-query");
+    assert_eq!(up.headers["x-api-key"], "test-key");
+    assert!(
+        !up.headers.contains_key("accept-encoding"),
+        "VEIL must ask for an answer it can read"
+    );
+
+    let r = &v.records(1).await[0];
+    assert_eq!(r["id"], id.as_str());
+    assert_eq!(
+        (
+            r["action"].as_str(),
+            r["mode"].as_str(),
+            r["format"].as_str()
+        ),
+        (Some("redacted"), Some("enforce"), Some("anthropic"))
+    );
+    assert_eq!(
+        r["path"], "/v1/messages",
+        "the query string must stay out of the log"
+    );
+    assert_eq!(
+        r["findings"],
+        serde_json::json!([{"kind": "aws_access_key", "part": "user", "count": 1}])
+    );
+    assert_eq!(
+        (r["model"].as_str(), r["status"].as_u64()),
+        (Some("claude-opus-5"), Some(200))
+    );
+    let a = &r["answer"];
+    assert_eq!(
+        (
+            a["stop_reason"].as_str(),
+            a["usage"]["input"].as_u64(),
+            a["usage"]["output"].as_u64(),
+            a["complete"].as_bool()
+        ),
+        (Some("end_turn"), Some(30), Some(4), Some(true))
+    );
+    let log = v.audit_text();
+    assert!(
+        !log.contains(&aws()) && !log.contains("in-the-query") && !log.contains("test-key"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn monitor_changes_nothing_and_says_what_enforce_would_do() {
+    let api = fake_api(vec![Reply::Json(ANSWER.into()), Reply::Json(ANSWER.into())]).await;
+    let v = veil(&format!(
+        "mode = \"monitor\"\n{}",
+        route("/", &api.url, "anthropic")
+    ))
+    .await;
+    let sent = ask_with_key();
+    client()
+        .request(post(&format!("{}/v1/messages", v.url), sent.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        api.last().body,
+        sent.as_bytes(),
+        "monitor mode must forward the request byte for byte"
+    );
+    let broken = r#"{"messages": [}"#;
+    let resp = client()
+        .request(post(&format!("{}/v1/messages", v.url), broken))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(api.last().body, broken.as_bytes());
+
+    let rs = v.records(2).await;
+    assert_eq!(rs[0]["action"], "would_redact");
+    assert_eq!(rs[1]["action"], "would_refuse");
+    assert!(rs[1]["note"].as_str().unwrap().contains("not valid JSON"));
+}
+
+fn anthropic_stream() -> Vec<String> {
+    [
+        r#"{"type":"message_start","message":{"model":"claude-opus-5","usage":{"input_tokens":9,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"read_file","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":21}}"#,
+        r#"{"type":"message_stop"}"#,
+    ]
+    .iter()
+    .map(|d| format!("event: x\ndata: {d}\n\n"))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_stream_passes_through_as_it_comes_and_is_summarised() {
+    let (release, wait) = oneshot::channel();
+    let api = fake_api(vec![Reply::Stream(anthropic_stream(), Some(wait))]).await;
+    let v = veil(&route("/", &api.url, "auto")).await;
+    let resp = client()
+        .request(post(
+            &format!("{}/v1/messages", v.url),
+            r#"{"stream":true,"messages":[]}"#,
+        ))
+        .await
+        .unwrap();
+    let mut body = resp.into_body();
+    // The first event reaches the agent while the API still holds the rest.
+    let first = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("the first event was held back")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.into_data().unwrap(), anthropic_stream()[0]);
+    release.send(()).unwrap();
+    let rest = body.collect().await.unwrap().to_bytes();
+    assert_eq!(rest, anthropic_stream()[1..].concat());
+
+    let r = &v.records(1).await[0];
+    assert_eq!(r["stream"], true);
+    let a = &r["answer"];
+    assert_eq!(a["tool_calls"], serde_json::json!(["read_file"]));
+    assert_eq!(
+        (
+            a["usage"]["output"].as_u64(),
+            a["stop_reason"].as_str(),
+            a["complete"].as_bool()
+        ),
+        (Some(21), Some("tool_use"), Some(true))
+    );
+}
+
+#[tokio::test]
+async fn openai_route_with_a_prefix() {
+    let reply = r#"{"model":"gpt-5","choices":[{"finish_reason":"stop","message":{"content":"ok"}}],"usage":{"prompt_tokens":11,"completion_tokens":2}}"#;
+    let api = fake_api(vec![Reply::Json(reply.into())]).await;
+    let v = veil(&format!(
+        "{}{}",
+        route("/openai", &format!("{}/v1", api.url), "auto"),
+        route("/", "http://127.0.0.1:1", "anthropic")
+    ))
+    .await;
+    let body = format!(
+        r#"{{"model":"gpt-5","messages":[{{"role":"assistant","tool_calls":[{{"id":"c","type":"function","function":{{"name":"w","arguments":"{{\"k\":\"{}\"}}"}}}}]}}]}}"#,
+        aws()
+    );
+    let resp = client()
+        .request(post(&format!("{}/openai/chat/completions", v.url), body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(api.last().path, "/v1/chat/completions");
+    let sent = String::from_utf8(api.last().body).unwrap();
+    assert!(
+        !sent.contains(&aws()) && sent.contains("REDACTED"),
+        "{sent}"
+    );
+    let r = &v.records(1).await[0];
+    assert_eq!(
+        (r["route"].as_str(), r["format"].as_str()),
+        (Some("/openai"), Some("openai"))
+    );
+    assert_eq!(
+        r["findings"],
+        serde_json::json!([{"kind": "aws_access_key", "part": "tool_call", "count": 1}])
+    );
+    assert_eq!(r["answer"]["usage"]["input"], 11);
+}
+
+#[tokio::test]
+async fn what_cannot_be_checked_is_refused_and_logged() {
+    let api = fake_api(vec![]).await;
+    let v = veil(&route("/api", &api.url, "anthropic")).await;
+    let c = client();
+    let no_route = c
+        .request(post(&format!("{}/elsewhere", v.url), "{}"))
+        .await
+        .unwrap();
+    assert_eq!(no_route.status(), 404);
+    let err: Value =
+        serde_json::from_slice(&no_route.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        err["error"]["type"], "veil_refused",
+        "refusals are JSON an SDK can read"
+    );
+
+    let gz = Request::post(format!("{}/api/v1/messages", v.url))
+        .header("content-encoding", "gzip")
+        .body(Full::new(Bytes::from_static(b"\x1f\x8b")))
+        .unwrap();
+    assert_eq!(c.request(gz).await.unwrap().status(), 400);
+    let big = post(
+        &format!("{}/api/v1/messages", v.url),
+        vec![b' '; veil::proxy::MAX_BODY + 1],
+    );
+    assert_eq!(c.request(big).await.unwrap().status(), 413);
+    let bad = post(
+        &format!("{}/api/v1/messages", v.url),
+        r#"{"content":"AKIA", }"#,
+    );
+    assert_eq!(c.request(bad).await.unwrap().status(), 400);
+    assert!(
+        api.seen.lock().unwrap().is_empty(),
+        "a refused request reached the API"
+    );
+
+    let rs = v.records(4).await;
+    assert!(rs.iter().all(|r| r["action"] == "refused"), "{rs:?}");
+    assert!(rs[1]["note"].as_str().unwrap().contains("compressed"));
+}
+
+#[tokio::test]
+async fn a_dead_upstream_is_a_502_and_still_logged() {
+    let v = veil(&route("/", "http://127.0.0.1:1", "anthropic")).await;
+    let resp = client()
+        .request(post(&format!("{}/v1/messages", v.url), ask_with_key()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    let r = &v.records(1).await[0];
+    // The request was redacted and then failed upstream: both are recorded.
+    assert_eq!(
+        (r["action"].as_str(), r["status"].as_u64()),
+        (Some("redacted"), Some(502))
+    );
+}
+
+#[tokio::test]
+async fn an_agent_that_leaves_mid_stream_is_logged_as_incomplete() {
+    let (_release, wait) = oneshot::channel::<()>();
+    let api = fake_api(vec![Reply::Stream(anthropic_stream(), Some(wait))]).await;
+    let v = veil(&route("/", &api.url, "auto")).await;
+    let resp = client()
+        .request(post(
+            &format!("{}/v1/messages", v.url),
+            r#"{"stream":true}"#,
+        ))
+        .await
+        .unwrap();
+    let mut body = resp.into_body();
+    body.frame().await.unwrap().unwrap();
+    drop(body);
+    let r = &v.records(1).await[0];
+    assert_eq!(r["answer"]["complete"], false);
+    assert!(
+        r["answer"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("closed the connection"),
+        "{r}"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_lets_answers_in_flight_finish() {
+    let (release, wait) = oneshot::channel();
+    let api = fake_api(vec![Reply::Stream(anthropic_stream(), Some(wait))]).await;
+    let mut v = veil(&route("/", &api.url, "auto")).await;
+    let resp = client()
+        .request(post(
+            &format!("{}/v1/messages", v.url),
+            r#"{"stream":true}"#,
+        ))
+        .await
+        .unwrap();
+    let mut body = resp.into_body();
+    body.frame().await.unwrap().unwrap();
+
+    v.stop.take().unwrap().send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // New connections are no longer taken...
+    assert!(
+        client()
+            .request(post(&format!("{}/v1/messages", v.url), "{}"))
+            .await
+            .is_err()
+    );
+    // ...but the answer already streaming still arrives in full.
+    release.send(()).unwrap();
+    let rest = body.collect().await.unwrap().to_bytes();
+    assert_eq!(rest, anthropic_stream()[1..].concat());
+    tokio::time::timeout(Duration::from_secs(5), v.done)
+        .await
+        .expect("serve did not return after the drain")
+        .unwrap();
+}

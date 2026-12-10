@@ -1,0 +1,151 @@
+//! The audit log: one JSON line per model call, written off the request path.
+//!
+//! A record says what was asked, by which route and format, what VEIL found
+//! and did, and what came back. It never holds a secret: findings are kinds,
+//! places and counts, and the logged path leaves out the query string,
+//! where keys are sometimes passed.
+
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Serialize;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::answer::Summary;
+use crate::config::Mode;
+use crate::inspect::{Format, Found};
+
+/// Records waiting to be written. Past this the newest are dropped and
+/// counted, so a slow disk can never slow the traffic down.
+const QUEUE: usize = 4096;
+
+/// What VEIL did with a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// Forwarded with nothing found.
+    Forwarded,
+    /// Forwarded with the findings redacted.
+    Redacted,
+    /// Monitor mode: forwarded unchanged, though enforce would have redacted.
+    WouldRedact,
+    /// Not forwarded: VEIL could not check it, or no route matched.
+    Refused,
+    /// Monitor mode: forwarded unchanged, though enforce would have refused.
+    WouldRefuse,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Record {
+    pub ts_ms: u64,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<Format>,
+    pub method: String,
+    pub path: String,
+    pub mode: Mode,
+    pub action: Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stream: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tools_offered: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<Found>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Summary>,
+    /// Time until the upstream's response headers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_ms: Option<u64>,
+    /// Time until the answer ended, or the agent left.
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Records dropped so far because the queue was full.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub audit_dropped: u64,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Audit hands records to the writer. Cloning it is cheap.
+#[derive(Clone)]
+pub struct Audit {
+    tx: mpsc::Sender<Record>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Audit {
+    /// start opens the destination ("-" for stdout, a path to append to)
+    /// and returns the handle and the writer task, which ends once every
+    /// Audit is dropped and the queue is written out.
+    pub fn start(dest: &str) -> std::io::Result<(Audit, JoinHandle<()>)> {
+        let out: Box<dyn Write + Send> = if dest == "-" {
+            Box::new(std::io::stdout())
+        } else {
+            Box::new(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dest)?,
+            )
+        };
+        let (tx, rx) = mpsc::channel(QUEUE);
+        let task = tokio::task::spawn_blocking(move || write_all(rx, out));
+        Ok((
+            Audit {
+                tx,
+                dropped: Arc::new(AtomicU64::new(0)),
+            },
+            task,
+        ))
+    }
+
+    pub fn log(&self, mut r: Record) {
+        r.audit_dropped = self.dropped.load(Ordering::Relaxed);
+        if self.tx.try_send(r).is_err() {
+            let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                eprintln!("veil: the audit log is falling behind; {n} records dropped so far");
+            }
+        }
+    }
+}
+
+fn write_all(mut rx: mpsc::Receiver<Record>, out: Box<dyn Write + Send>) {
+    let mut out = std::io::BufWriter::new(out);
+    while let Some(r) = rx.blocking_recv() {
+        let mut batch = vec![r];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        for r in batch {
+            if serde_json::to_writer(&mut out, &r).is_ok() {
+                let _ = out.write_all(b"\n");
+            }
+        }
+        // Written out whenever the queue runs dry, so the log is current.
+        if let Err(e) = out.flush() {
+            eprintln!("veil: cannot write the audit log: {e}");
+        }
+    }
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}

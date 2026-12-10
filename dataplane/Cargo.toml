@@ -1,0 +1,27 @@
+[package]
+name = "veil"
+version = "0.1.0"
+edition = "2024"
+description = "VEIL Shield data plane: an inline firewall for agent traffic to model APIs"
+license = "MIT"
+publish = false
+
+[dependencies]
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+http-body = "1"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["server", "client", "http1"] }
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["ring", "webpki-roots", "http1", "tls12", "logging"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server", "client-legacy", "http1", "server-graceful"] }
+pin-project-lite = "0.2.19"
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }
+tokio = { version = "1.54.1", features = ["full"] }
+toml = "1.2.3"
+uuid = { version = "1.29.3", features = ["v7"] }
+
+[dev-dependencies]
+http-body-util = { version = "0.1.5", features = ["channel"] }
+tempfile = "3.27.0"
