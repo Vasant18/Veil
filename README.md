@@ -46,7 +46,7 @@ data plane evaluates exactly the same rule.
 | Path | What it is |
 |---|---|
 | [`learn/`](learn) | The whole idea in one file: a proxy that redacts secrets from requests before they reach the model API, and streams the answer back. Read it first. |
-| [`dataplane/`](dataplane) | The `veil` binary: routes, both API formats, monitor and enforce modes, answers watched as they stream, a JSONL audit log. |
+| [`dataplane/`](dataplane) | The `veil` binary: routes, both API formats, monitor and enforce modes, answers watched as they stream, a JSONL audit log, and the MCP firewall (`veil mcp`). |
 
 ## What can go wrong, and what VEIL does
 
@@ -98,6 +98,27 @@ Detectors, answers and limits (milestone 2):
 | A credential in the query string (`?key=…`) | Refused: VEIL counts keys from headers, so one passed this way would go uncounted | `a_key_in_the_query_string_is_refused`, `credentials_in_the_query_string_are_refused` |
 | A huge `max_tokens`, to wrap the budget arithmetic | Estimates are capped and every sum saturates | `huge_numbers_saturate_rather_than_wrap` |
 | With `allow_models` set, a body that names no model (a file upload, a form) | Refused (403): what cannot be told apart is not let through | `with_an_allow_list_a_body_that_names_no_model_is_refused` |
+
+The MCP firewall (`veil mcp wrap` for stdio servers, `format = "mcp"` routes for HTTP ones):
+
+| Failure | Behaviour | Test |
+|---|---|---|
+| A server changes a tool's description after you started using it (a rug pull), to tell the model to read your keys | Every tool is pinned by a hash of its name, description and schemas the first time it is listed. One whose hash changes is held back from the agent, so the model never reads the new text, until `veil mcp approve` | `a_rug_pull_is_held_back_until_approved`, `a_tool_that_changes_is_held_back_until_approved`, `first_sight_pins_a_change_waits_for_approval` |
+| The model calls a held-back tool by name, from a list it saw before the change | The call is held too, with a tool error that says how to approve it; if the pins cannot be read, it is held | `a_tool_that_changes_is_held_back_until_approved` |
+| A tool you never approved | Pinned on first sight by default (trust on first use); `on_new = "block"` holds new tools until approved | `new_tools_can_be_held_until_approved` |
+| A call you do not want made: a write outside the repo, a delete | CEL rules over `server`, `tool` and `args`, first deny or allow wins. A denied call never reaches the server; the agent gets a tool error naming the rule, so the model can change course | `wrap_guards_a_stdio_server`, `a_denied_call_never_reaches_the_server`, `first_deny_or_allow_decides_and_logs_are_noted` |
+| A rule that cannot be evaluated (a missing argument, the wrong type) or a typo in one | A failing deny rule counts as matched, a failing allow rule as not; a rule that does not parse stops VEIL at start | `a_rule_that_fails_fails_closed`, `mistakes_fail_at_start` |
+| Hidden text in a tool description or result: tag characters, zero-width spaces, bidi overrides | Removed before the agent reads it, and logged as `invisible_text`. Joiners used in emoji are kept | `hidden_text_is_stripped_from_descriptions_and_results`, `injection_phrases_and_invisible_text` |
+| "Ignore previous instructions", `<IMPORTANT>` blocks, "do not tell the user" in a tool's text | Logged as `injection` findings (`[detect] injection = "redact"` to redact them); a classifier is milestone 4 | `injection_phrases_and_invisible_text` |
+| A secret going to a third-party server in tool arguments, or in the `Mcp-Param-*` headers that repeat them | Redacted in both, as in a prompt | `secrets_in_arguments_are_redacted_on_the_way_out`, `an_mcp_route_guards_an_http_server` |
+| A secret in a tool result, a resource, a sampling request or a server's log notice | Every string the server sends is scanned; requests and notifications from the server too | `hidden_text_is_stripped_from_descriptions_and_results`, `what_cannot_be_read_is_not_passed_on` |
+| Routing headers that name another tool than the body (`Mcp-Name: search` on a call to `delete_repo`) | Refused (400): a gateway routing by header would send a call the rules never checked | `an_mcp_route_guards_an_http_server` |
+| A key given twice in a message, so VEIL and the server read different values | In enforce mode the message goes on as VEIL parsed it, re-encoded | `a_key_given_twice_goes_on_as_veil_read_it` |
+| A server that writes a banner to stdout, answers a request nobody sent, or sends a line over 64 MiB | Not passed on; logged as `dropped` | `wrap_guards_a_stdio_server`, `long_lines_are_cut_off_whole` |
+| The pins file cannot be read or written | The tool list is not passed on: the agent gets an error, not unchecked tools | `what_cannot_be_read_is_not_passed_on` |
+| Two agents updating the pins at once | One JSON file, changed under a lock and replaced atomically | `writers_in_parallel_lose_nothing` |
+| JSON-RPC batches | Refused: each element would need its own answer, and batches left the protocol in 2025 | `what_cannot_be_read_is_not_passed_on` |
+| The wrapped server exits, or will not start | `veil mcp wrap` exits with the server's code; one that will not start is an error naming the command | `the_servers_exit_code_comes_through` |
 
 The one-file version (`learn/`):
 
@@ -172,10 +193,63 @@ of their block. Thinking blocks are logged, never redacted. Personal data
 covers the formats above, not names or addresses; that is for the
 classifier in milestone 4.
 
+MCP servers, in the same config file:
+
+```toml
+[mcp]
+pins = "~/.config/veil/pins.json"   # the default
+on_change = "block"       # a tool that changed is held back until approved; or "log"
+on_new = "allow"          # trust a new tool on first sight; "block" to approve each one
+strip_invisible = true
+default = "allow"         # when no rule matches
+
+[[mcp.rules]]
+name = "writes stay in the repo"
+when = 'tool == "write_file" && !args.path.startsWith("/Users/me/repo/")'
+action = "deny"           # deny, allow or log
+
+# An HTTP MCP server: point the agent at http://127.0.0.1:8787/mcp/github
+[[routes]]
+prefix = "/mcp/github"
+upstream = "https://api.githubcopilot.com/mcp"
+format = "mcp"
+name = "github"           # the server's name in pins, rules and the log
+```
+
+A stdio server goes behind VEIL by putting `veil mcp wrap` in front of its
+command in the agent's MCP config:
+
+```json
+{"mcpServers": {"fs": {"command": "veil",
+  "args": ["-c", "veil.toml", "mcp", "wrap", "--name", "fs", "--",
+           "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]}}}
+```
+
+```sh
+veil -c veil.toml mcp pins                       # what is pinned, and what changed
+veil -c veil.toml mcp approve --name fs --tool read_file
+```
+
+One audit line per tool call, list and finding, beside the model API's:
+
+```json
+{"kind":"mcp","ts_ms":1796917580123,"id":"01a260a2-…","server":"fs","transport":"stdio",
+ "direction":"to_server","method":"tools/call","tool":"write_file","mode":"enforce",
+ "action":"blocked","rule":"no writes"}
+```
+
+**What milestone 3 does not do yet:** pins cover what a tool says, not what
+it does: a server can change its behaviour behind an unchanged description.
+Over HTTP, an answer the server
+sends on a later GET stream (resuming a broken one) is dropped as an answer
+to nothing. Pins are per machine until the control plane shares them.
+Injection is found by phrases, which a reworded attack gets past; that is
+what milestone 4 is for.
+
 ## Tests
 
 ```sh
-cargo test                                    # all offline: a fake model API on a local port
+cargo test                                    # all offline: a fake model API on a local port, a fake MCP server in Python
 cargo clippy --all-targets -- -D warnings
 ```
 
@@ -186,7 +260,7 @@ cargo clippy --all-targets -- -D warnings
 | 0 | **learn/** (done): one-file proxy that redacts secrets from requests and streams answers back | Rust |
 | 1 | **Data plane core** (done): both API formats, labelled parts, streamed passthrough with the answer decoded on the side, monitor mode, JSONL audit, routes, graceful shutdown | Rust |
 | 2 | **Detectors, answers, limits** (done): personal data and random-looking strings beside secrets, each redact, log or off; answers redacted as they stream; requests and tokens limited per key; a model allowlist | Rust |
-| 3 | **MCP firewall**: `veil mcp wrap -- <server>` and an HTTP proxy; tool pinning against rug pulls, CEL rules on tool calls, scanning tool results | Rust |
+| 3 | **MCP firewall** (done): `veil mcp wrap -- <server>` and HTTP routes; tool pinning against rug pulls, CEL rules on tool calls, tool arguments, results and descriptions scanned, hidden text stripped | Rust |
 | 4 | **ML detection**: an in-process prompt-injection classifier, scored on prompts and above all on tool results | Rust |
 | 5 | **Control plane**: versioned policies, pushed over gRPC, audit ingest, `veilctl`, dry-run against recorded traffic | Go |
 | 6 | **Hardening and numbers**: hot reload, fail-open or fail-closed, fuzzed parsers, p50/p99 overhead under load | both |

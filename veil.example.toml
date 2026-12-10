@@ -16,6 +16,22 @@ requests_per_minute = 60
 tokens_per_minute = 200000
 tokens_per_day = 5000000
 
+[mcp]                       # for `veil mcp wrap` and format = "mcp" routes
+on_change = "block"         # a tool whose description changed waits for `veil mcp approve`
+on_new = "allow"            # pin new tools on first sight; "block" to approve each one
+
+[[mcp.rules]]               # CEL over server, tool and args; first deny or allow wins
+name = "no deletes"
+when = 'tool.startsWith("delete")'
+action = "deny"
+
+# An HTTP MCP server: http://127.0.0.1:8787/mcp/github
+[[routes]]
+prefix = "/mcp/github"
+upstream = "https://api.githubcopilot.com/mcp"
+format = "mcp"
+name = "github"
+
 # OpenAI-compatible servers under a prefix, which is stripped:
 # OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1 → https://api.openai.com/v1/...
 [[routes]]
