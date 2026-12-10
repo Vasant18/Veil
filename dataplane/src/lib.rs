@@ -11,6 +11,7 @@ pub mod holdback;
 pub mod inspect;
 pub mod limits;
 pub mod mcp;
+pub mod mcp_http;
 pub mod mcp_wrap;
 pub mod pins;
 pub mod proxy;

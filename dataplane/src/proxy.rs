@@ -1,5 +1,6 @@
 //! The proxy: route, inspect, forward, watch the answer, audit.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
@@ -16,14 +17,17 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
+use serde_json::Value;
 use tokio::net::TcpListener;
 
 use crate::answer::{Summary, Watched, Watcher};
 use crate::audit::{Action, Audit, Record, now_ms};
-use crate::config::{Config, Mode, Route};
+use crate::config::{Config, Mode, Route, RouteFormat};
 use crate::detect::Act;
 use crate::inspect::{self, Inspection};
 use crate::limits::{self, Limiter, Verdict};
+use crate::mcp::{Call, Guard, Out};
+use crate::mcp_http::{self, EventBody, Events};
 use crate::rewrite::{self, MAX_REPLY, Rewritten};
 
 /// Requests bigger than this are refused, so one call cannot exhaust memory.
@@ -45,6 +49,8 @@ pub struct Proxy {
     client: Upstream,
     audit: Audit,
     limiter: Arc<Limiter>,
+    /// The guard of each MCP route, by prefix.
+    mcp: HashMap<String, Arc<Guard>>,
 }
 
 /// Fail is a request VEIL answers itself.
@@ -75,8 +81,25 @@ impl Proxy {
             .https_or_http()
             .enable_http1()
             .wrap_connector(http);
+        let mcp = cfg
+            .routes
+            .iter()
+            .filter(|r| r.format == RouteFormat::Mcp)
+            .map(|r| {
+                let g = Guard::new(
+                    &r.name,
+                    "http",
+                    cfg.mcp.clone(),
+                    cfg.detect,
+                    cfg.mode,
+                    audit.clone(),
+                );
+                (r.prefix.clone(), Arc::new(g))
+            })
+            .collect();
         Arc::new(Proxy {
             limiter: Limiter::new(cfg.limits),
+            mcp,
             cfg,
             client: Client::builder(TokioExecutor::new()).build(tls),
             audit,
@@ -84,6 +107,11 @@ impl Proxy {
     }
 
     async fn handle(&self, req: Request<Incoming>) -> Response<Body> {
+        if let Some((route, path)) = self.cfg.route(req.uri().path())
+            && let Some(guard) = self.mcp.get(&route.prefix)
+        {
+            return self.handle_mcp(req, route, &path, guard.clone()).await;
+        }
         let start = Instant::now();
         let mut rec = Record {
             ts_ms: now_ms(),
@@ -363,7 +391,8 @@ impl Proxy {
 
         let (mut rparts, rbody) = resp.into_parts();
         let policy = self.cfg.detect;
-        let redacts = [policy.secrets, policy.pii, policy.entropy].contains(&Act::Redact);
+        let redacts =
+            [policy.secrets, policy.pii, policy.entropy, policy.injection].contains(&Act::Redact);
         let encoded = rparts
             .headers
             .get(header::CONTENT_ENCODING)
@@ -471,6 +500,229 @@ impl Proxy {
             }
         }
     }
+}
+
+impl Proxy {
+    /// handle_mcp passes one exchange with an MCP server over HTTP, every
+    /// message through the route's guard. VEIL answers in JSON-RPC, which an
+    /// MCP client reads, rather than in the model APIs' error shape.
+    async fn handle_mcp(
+        &self,
+        req: Request<Incoming>,
+        route: &Route,
+        path: &str,
+        guard: Arc<Guard>,
+    ) -> Response<Body> {
+        let monitor = guard.monitor();
+        let (mut parts, body) = req.into_parts();
+        let raw = match Limited::new(body, MAX_BODY).collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => {
+                return rpc_fail(
+                    &guard,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &Value::Null,
+                    format!(
+                        "cannot read the request (limit {} MiB): {e}",
+                        MAX_BODY >> 20
+                    ),
+                );
+            }
+        };
+        let mut call: Option<Call> = None;
+        let send = if parts.method == hyper::Method::POST {
+            if encoded(&parts.headers) && !monitor {
+                return rpc_fail(
+                    &guard,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    &Value::Null,
+                    "the request is compressed, and VEIL reads only plain bodies".into(),
+                );
+            }
+            let (g, r) = (guard.clone(), raw.clone());
+            let Ok((out, c)) = tokio::task::spawn_blocking(move || g.from_agent(&r)).await else {
+                return rpc_fail(
+                    &guard,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &Value::Null,
+                    FAILED.into(),
+                );
+            };
+            call = c;
+            let sent = match out {
+                Out::Send(b) => Bytes::from(b),
+                Out::Reply(b) => {
+                    // A blocked tool call is a tool error, which is a result;
+                    // a message VEIL could not read is the client's error.
+                    let unread =
+                        serde_json::from_slice::<Value>(&b).is_ok_and(|v| v.get("error").is_some());
+                    let status = if unread {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::OK
+                    };
+                    return json_response(status, Bytes::from(b));
+                }
+                Out::Drop => {
+                    return rpc_fail(
+                        &guard,
+                        StatusCode::BAD_REQUEST,
+                        &Value::Null,
+                        "the request was not passed on".into(),
+                    );
+                }
+            };
+            let msg: Value = serde_json::from_slice(&sent).unwrap_or(Value::Null);
+            if let Err(e) = mcp_http::check_headers(&guard, &mut parts.headers, &msg)
+                && !monitor
+            {
+                let id = call.as_ref().map_or(Value::Null, |c| c.id.clone());
+                return rpc_fail(&guard, StatusCode::BAD_REQUEST, &id, e);
+            }
+            sent
+        } else {
+            raw
+        };
+        let id = call.as_ref().map_or(Value::Null, |c| c.id.clone());
+
+        parts.uri = match target(route, path, parts.uri.query()) {
+            Ok(u) => u,
+            Err(f) => return rpc_fail(&guard, f.status, &id, f.msg),
+        };
+        strip_hop_by_hop(&mut parts.headers);
+        parts.headers.remove(header::HOST);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove(header::ACCEPT_ENCODING);
+        parts.headers.append(header::VIA, VIA);
+        let resp = match self
+            .client
+            .request(Request::from_parts(parts, Full::new(send)))
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return rpc_fail(
+                    &guard,
+                    StatusCode::BAD_GATEWAY,
+                    &id,
+                    format!("the MCP server did not answer: {e}"),
+                );
+            }
+        };
+        let (mut rparts, rbody) = resp.into_parts();
+        strip_hop_by_hop(&mut rparts.headers);
+        rparts.headers.append(header::VIA, VIA);
+        if encoded(&rparts.headers) && !monitor {
+            return rpc_fail(
+                &guard,
+                StatusCode::BAD_GATEWAY,
+                &id,
+                "the answer came compressed, and VEIL reads only plain answers".into(),
+            );
+        }
+        let content_type = rparts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if content_type.starts_with("text/event-stream") {
+            rparts.headers.remove(header::CONTENT_LENGTH);
+            let body = EventBody::new(rbody, Events::new(guard, call));
+            return Response::from_parts(rparts, body.boxed());
+        }
+        if content_type.contains("json") {
+            let raw = match Limited::new(rbody, MAX_REPLY).collect().await {
+                Ok(b) => b.to_bytes(),
+                Err(e) => {
+                    return rpc_fail(
+                        &guard,
+                        StatusCode::BAD_GATEWAY,
+                        &id,
+                        format!(
+                            "the answer could not be read whole to check it (limit {} MiB): {e}",
+                            MAX_REPLY >> 20
+                        ),
+                    );
+                }
+            };
+            let answering = call.filter(|c| mcp_http::answers(&raw, c));
+            let (g, r) = (guard.clone(), raw.clone());
+            let out =
+                match tokio::task::spawn_blocking(move || g.from_server(&r, answering.as_ref()))
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(_) => {
+                        return rpc_fail(
+                            &guard,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &id,
+                            FAILED.into(),
+                        );
+                    }
+                };
+            let body = match out {
+                Out::Send(b) | Out::Reply(b) => Bytes::from(b),
+                Out::Drop => {
+                    return rpc_fail(
+                        &guard,
+                        StatusCode::BAD_GATEWAY,
+                        &id,
+                        "the MCP server's answer was not passed on".into(),
+                    );
+                }
+            };
+            rparts
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+            return Response::from_parts(
+                rparts,
+                Full::new(body).map_err(|never| match never {}).boxed(),
+            );
+        }
+        // An accepted notification has no body. Anything else that succeeded
+        // is something VEIL cannot read, so in enforce mode it is not passed on.
+        let empty = rparts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .is_some_and(|v| v.as_bytes() == b"0")
+            || matches!(rparts.status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT);
+        if rparts.status.is_success() && !empty && !monitor {
+            return rpc_fail(
+                &guard,
+                StatusCode::BAD_GATEWAY,
+                &id,
+                format!("the MCP server answered with {content_type:?}, which VEIL does not read"),
+            );
+        }
+        Response::from_parts(rparts, rbody.boxed())
+    }
+}
+
+fn encoded(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+}
+
+fn json_response(status: StatusCode, body: Bytes) -> Response<Body> {
+    let mut resp = Response::new(Full::new(body).map_err(|never| match never {}).boxed());
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+/// rpc_fail answers an MCP client itself, logs why, and says so on stderr.
+fn rpc_fail(guard: &Guard, status: StatusCode, id: &Value, msg: String) -> Response<Body> {
+    eprintln!("veil mcp: {status}: {msg}");
+    guard.failed("to_agent", "", msg.clone());
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": format!("veil: {msg}")}});
+    json_response(status, Bytes::from(body.to_string()))
 }
 
 /// target puts the request's path under the upstream's own path, so an
