@@ -1,0 +1,19 @@
+[package]
+name = "veil-learn"
+version = "0.1.0"
+edition = "2024"
+description = "VEIL Shield in one file: a proxy that redacts secrets before they reach a model API"
+license = "MIT"
+publish = false
+
+[dependencies]
+bytes = "1.12.2"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["server", "client", "http1"] }
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["ring", "webpki-roots", "http1", "tls12", "logging"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server", "client-legacy", "http1"] }
+regex = "1.13.2"
+tokio = { version = "1.54.1", features = ["full"] }
+
+[dev-dependencies]
+http-body-util = { version = "0.1.5", features = ["channel"] }
