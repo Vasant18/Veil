@@ -1,0 +1,563 @@
+//! Detectors: what in a piece of text must not leave, or should be noted.
+//!
+//! Three categories, each set to redact, log or off:
+//!
+//!   - secret: well-known key formats and private key blocks
+//!   - pii: personal data, each kind checked beyond its shape (a card
+//!     number must pass Luhn, an Aadhaar number Verhoeff, an IBAN mod 97),
+//!     so a random 16-digit number is not a card
+//!   - entropy: long random-looking strings that match no known format,
+//!     the keys nobody wrote a pattern for
+//!
+//! Every rule runs over the same text. Where two hits overlap the higher
+//! category wins (secret, then pii, then entropy), so a key is not counted
+//! twice.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Category {
+    Secret,
+    Pii,
+    Entropy,
+}
+
+/// What to do with a hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Act {
+    #[default]
+    Redact,
+    Log,
+    Off,
+}
+
+/// Policy sets the act for each category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub secrets: Act,
+    pub pii: Act,
+    pub entropy: Act,
+}
+
+impl Default for Policy {
+    /// Secrets are redacted. Personal data and random strings are only
+    /// logged: your own email in a prompt is usually meant, and a hash is
+    /// not a key.
+    fn default() -> Self {
+        Policy {
+            secrets: Act::Redact,
+            pii: Act::Log,
+            entropy: Act::Log,
+        }
+    }
+}
+
+impl Policy {
+    pub fn act(&self, c: Category) -> Act {
+        match c {
+            Category::Secret => self.secrets,
+            Category::Pii => self.pii,
+            Category::Entropy => self.entropy,
+        }
+    }
+
+    /// Everything on, everything redacted: for scrubbing logs.
+    pub const ALL: Policy = Policy {
+        secrets: Act::Redact,
+        pii: Act::Redact,
+        entropy: Act::Redact,
+    };
+}
+
+/// Hit is one finding: its kind, category and byte range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub kind: &'static str,
+    pub category: Category,
+    pub start: usize,
+    pub end: usize,
+}
+
+type Check = fn(&str) -> bool;
+
+struct Rule {
+    kind: &'static str,
+    category: Category,
+    re: Regex,
+    check: Option<Check>,
+}
+
+pub const PRIVATE_KEY: &str = "private_key";
+
+static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
+    use Category::*;
+    let rule = |kind, category, re: &str, check: Option<Check>| Rule {
+        kind,
+        category,
+        re: Regex::new(re).expect("rule compiles"),
+        check,
+    };
+    vec![
+        rule(
+            "aws_access_key",
+            Secret,
+            r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+            None,
+        ),
+        rule(
+            "github_token",
+            Secret,
+            r"\bgh[pousr]_[A-Za-z0-9]{36,}\b",
+            None,
+        ),
+        rule(
+            "anthropic_key",
+            Secret,
+            r"\bsk-ant-[A-Za-z0-9_-]{20,}",
+            None,
+        ),
+        rule(
+            "openai_key",
+            Secret,
+            r"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}",
+            None,
+        ),
+        // The whole block: the key is the base64 after BEGIN, not the line.
+        rule(
+            PRIVATE_KEY,
+            Secret,
+            r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+            None,
+        ),
+        rule(
+            "email",
+            Pii,
+            r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b",
+            None,
+        ),
+        rule("credit_card", Pii, r"\b\d(?:[ -]?\d){12,18}\b", Some(card)),
+        rule("us_ssn", Pii, r"\b\d{3}-\d{2}-\d{4}\b", Some(ssn)),
+        // International form only: a bare 10-digit number is too often not a phone.
+        rule(
+            "phone",
+            Pii,
+            r"\+\d{1,3}(?:[ .-]?\(?\d{1,4}\)?){2,5}\b",
+            Some(phone),
+        ),
+        rule(
+            "in_aadhaar",
+            Pii,
+            r"\b[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}\b",
+            Some(aadhaar),
+        ),
+        rule(
+            "in_pan",
+            Pii,
+            r"\b[A-Z]{3}[PCHFATBLJG][A-Z]\d{4}[A-Z]\b",
+            None,
+        ),
+        rule("iban", Pii, r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b", Some(iban)),
+        // Unbounded, so a long base64 blob (an image) is one run, and skipped.
+        rule(
+            "high_entropy",
+            Entropy,
+            r"[A-Za-z0-9+/=_-]{24,}",
+            Some(random_looking),
+        ),
+    ]
+});
+
+/// find returns the hits in text for every category not turned off,
+/// without overlaps, in text order.
+pub fn find(text: &str, policy: &Policy) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    for r in RULES.iter() {
+        if policy.act(r.category) == Act::Off {
+            continue;
+        }
+        for m in r.re.find_iter(text) {
+            // Personal data stands alone: digits glued to letters or dashes
+            // are part of an ID (a UUID's last group can pass a checksum).
+            let alone = r.category != Category::Pii || standalone(text, m.start(), m.end());
+            if alone && r.check.is_none_or(|ok| ok(m.as_str())) {
+                hits.push(Hit {
+                    kind: r.kind,
+                    category: r.category,
+                    start: m.start(),
+                    end: m.end(),
+                });
+            }
+        }
+    }
+    resolve(hits)
+}
+
+fn standalone(text: &str, start: usize, end: usize) -> bool {
+    let glued =
+        |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    !glued(text[..start].chars().next_back()) && !glued(text[end..].chars().next())
+}
+
+/// resolve keeps the strongest of overlapping hits.
+fn resolve(mut hits: Vec<Hit>) -> Vec<Hit> {
+    hits.sort_by_key(|h| (h.category, h.start));
+    let mut kept: Vec<Hit> = Vec::new();
+    for h in hits {
+        if !kept.iter().any(|k| h.start < k.end && k.start < h.end) {
+            kept.push(h);
+        }
+    }
+    kept.sort_by_key(|h| h.start);
+    kept
+}
+
+pub fn marker(kind: &str) -> String {
+    format!("[REDACTED:{kind}]")
+}
+
+/// apply replaces the hits whose category is set to redact. None means
+/// nothing changed.
+pub fn apply(text: &str, hits: &[Hit], policy: &Policy) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    let mut changed = false;
+    for h in hits
+        .iter()
+        .filter(|h| policy.act(h.category) == Act::Redact)
+    {
+        out.push_str(&text[at..h.start]);
+        out.push_str(&marker(h.kind));
+        at = h.end;
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[at..]);
+    Some(out)
+}
+
+/// scrub redacts everything any rule finds, whatever the policy: for text
+/// that goes into VEIL's own logs.
+pub fn scrub(text: &str) -> String {
+    apply(text, &find(text, &Policy::ALL), &Policy::ALL).unwrap_or_else(|| text.to_string())
+}
+
+static PEM_BEGIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----").unwrap());
+static PEM_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----END [A-Z ]*PRIVATE KEY-----").unwrap());
+
+/// opens_key reports whether text starts a private key block it does not end.
+pub fn opens_key(text: &str) -> bool {
+    PEM_BEGIN
+        .find_iter(text)
+        .last()
+        .is_some_and(|b| !PEM_END.is_match(&text[b.end()..]))
+}
+
+/// key_end is where the END line of an open key block finishes in text.
+pub fn key_end(text: &str) -> Option<usize> {
+    PEM_END.find(text).map(|m| m.end())
+}
+
+/// Scanner scans a sequence of strings in the order a model reads them.
+/// A private key whose BEGIN line is in one string and the rest in later
+/// ones, as when a file is read in parts, is followed across them.
+pub struct Scanner {
+    policy: Policy,
+    in_key: bool,
+}
+
+impl Scanner {
+    pub fn new(policy: Policy) -> Self {
+        Scanner {
+            policy,
+            in_key: false,
+        }
+    }
+
+    /// next scans one string: the redacted text (None if unchanged) and
+    /// every hit, redacted or only logged.
+    pub fn next(&mut self, text: &str) -> (Option<String>, Vec<Hit>) {
+        let mut hits = Vec::new();
+        let mut from = 0;
+        if self.in_key {
+            match key_end(text) {
+                Some(end) => {
+                    self.in_key = false;
+                    from = end;
+                }
+                None => from = text.len(),
+            }
+            hits.push(Hit {
+                kind: PRIVATE_KEY,
+                category: Category::Secret,
+                start: 0,
+                end: from,
+            });
+        }
+        let rest = &text[from..];
+        hits.extend(find(rest, &self.policy).into_iter().map(|h| Hit {
+            start: h.start + from,
+            end: h.end + from,
+            ..h
+        }));
+        if self.policy.secrets != Act::Off && opens_key(rest) {
+            self.in_key = true;
+        }
+        (apply(text, &hits, &self.policy), hits)
+    }
+}
+
+fn digits(s: &str) -> Vec<u32> {
+    s.chars().filter_map(|c| c.to_digit(10)).collect()
+}
+
+fn luhn(d: &[u32]) -> bool {
+    let sum: u32 = d
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, &x)| {
+            if i % 2 == 1 {
+                if x * 2 > 9 { x * 2 - 9 } else { x * 2 }
+            } else {
+                x
+            }
+        })
+        .sum();
+    sum % 10 == 0
+}
+
+fn card(s: &str) -> bool {
+    let d = digits(s);
+    // Card numbers start 2-6; a run of one digit is a placeholder.
+    (13..=19).contains(&d.len())
+        && (2..=6).contains(&d[0])
+        && d.iter().any(|&x| x != d[0])
+        && luhn(&d)
+}
+
+fn ssn(s: &str) -> bool {
+    let d = digits(s);
+    let area = d[0] * 100 + d[1] * 10 + d[2];
+    area != 0 && area != 666 && area < 900 && (d[3], d[4]) != (0, 0) && d[5..] != [0, 0, 0, 0]
+}
+
+fn phone(s: &str) -> bool {
+    (8..=15).contains(&digits(s).len())
+}
+
+fn aadhaar(s: &str) -> bool {
+    const D: [[u8; 10]; 10] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 2, 3, 4, 0, 6, 7, 8, 9, 5],
+        [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
+        [3, 4, 0, 1, 2, 8, 9, 5, 6, 7],
+        [4, 0, 1, 2, 3, 9, 5, 6, 7, 8],
+        [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
+        [6, 5, 9, 8, 7, 1, 0, 4, 3, 2],
+        [7, 6, 5, 9, 8, 2, 1, 0, 4, 3],
+        [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
+        [9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    ];
+    const P: [[u8; 10]; 8] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 5, 7, 6, 2, 8, 3, 0, 9, 4],
+        [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
+        [8, 9, 1, 6, 0, 4, 3, 5, 2, 7],
+        [9, 4, 5, 3, 1, 2, 6, 8, 7, 0],
+        [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
+        [2, 7, 9, 3, 8, 0, 6, 4, 1, 5],
+        [7, 0, 4, 6, 9, 1, 3, 2, 5, 8],
+    ];
+    let d = digits(s);
+    let mut c = 0u8;
+    for (i, &x) in d.iter().rev().enumerate() {
+        c = D[c as usize][P[i % 8][x as usize] as usize];
+    }
+    c == 0
+}
+
+fn iban(s: &str) -> bool {
+    let moved = format!("{}{}", &s[4..], &s[..4]);
+    let mut rem: u32 = 0;
+    for c in moved.chars() {
+        let v = match c {
+            '0'..='9' => c as u32 - '0' as u32,
+            'A'..='Z' => c as u32 - 'A' as u32 + 10,
+            _ => return false,
+        };
+        rem = if v >= 10 {
+            (rem * 100 + v) % 97
+        } else {
+            (rem * 10 + v) % 97
+        };
+    }
+    rem == 1
+}
+
+/// random_looking is a long run with letters of both cases, digits, and
+/// high entropy. Hex (hashes, UUIDs) has two classes and does not count;
+/// neither do words run together.
+fn random_looking(s: &str) -> bool {
+    if s.len() > 512 {
+        return false;
+    }
+    let classes = [
+        s.bytes().any(|b| b.is_ascii_uppercase()),
+        s.bytes().any(|b| b.is_ascii_lowercase()),
+        s.bytes().any(|b| b.is_ascii_digit()),
+    ];
+    if classes.iter().filter(|&&c| c).count() < 3 {
+        return false;
+    }
+    let mut counts = [0u32; 256];
+    for b in s.bytes() {
+        counts[b as usize] += 1;
+    }
+    let n = s.len() as f64;
+    let bits: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / n;
+            -p * p.log2()
+        })
+        .sum();
+    bits >= 4.3
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    // Built at run time so this file does not look like it leaks keys.
+    pub fn aws() -> String {
+        format!("AKIA{}", "IOSFODNN7EXAMPLE")
+    }
+
+    fn kinds(text: &str, policy: &Policy) -> Vec<&'static str> {
+        find(text, policy).into_iter().map(|h| h.kind).collect()
+    }
+
+    #[test]
+    fn secrets_are_redacted_by_default_and_overlaps_resolve() {
+        let gh = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let text = format!("{} {gh} {}$1", aws(), aws());
+        let p = Policy::default();
+        // The GitHub token is also random-looking: it is counted once, as a secret.
+        assert_eq!(
+            kinds(&text, &p),
+            ["aws_access_key", "github_token", "aws_access_key"]
+        );
+        assert_eq!(
+            apply(&text, &find(&text, &p), &p).unwrap(),
+            "[REDACTED:aws_access_key] [REDACTED:github_token] [REDACTED:aws_access_key]$1"
+        );
+        for benign in [
+            "AKIA too short",
+            "ghp_short",
+            "sk-ant-",
+            "the BEGIN of a key",
+        ] {
+            assert!(find(benign, &p).is_empty(), "{benign}");
+        }
+    }
+
+    #[test]
+    fn personal_data_is_checked_beyond_its_shape() {
+        let p = Policy::default();
+        let real = [
+            ("mail vessey@example.co.in now", "email"),
+            ("card 4111 1111 1111 1111", "credit_card"),
+            ("card 5500-0000-0000-0004", "credit_card"),
+            ("ssn 123-45-6789", "us_ssn"),
+            ("call +91 98765 43210", "phone"),
+            ("call +1 (415) 555-0132", "phone"),
+            ("aadhaar 2345 6789 0124", "in_aadhaar"),
+            ("pan ABCPE1234F", "in_pan"),
+            ("iban GB82WEST12345698765432", "iban"),
+        ];
+        for (text, kind) in real {
+            assert_eq!(kinds(text, &p), [kind], "{text}");
+        }
+        // The same shapes, failing their checks.
+        for text in [
+            "card 4111 1111 1111 1112",
+            "order 1111111111111111",
+            "ssn 000-12-3456",
+            "aadhaar 2345 6789 0123",
+            "pan ABCXE1234F",
+            "iban GB82WEST12345698765431",
+            "version 1.2.3-4",
+            "call 9876543210",
+        ] {
+            assert!(kinds(text, &p).is_empty(), "{text}: {:?}", kinds(text, &p));
+        }
+        // Logged by default, not redacted.
+        let t = "mail a@b.io";
+        assert!(apply(t, &find(t, &p), &p).is_none());
+    }
+
+    #[test]
+    fn entropy_finds_unknown_keys_but_not_hashes_or_words() {
+        let p = Policy::default();
+        assert_eq!(
+            kinds("token=Zx9Qp2Lm7Rt4Vb8Nc1Kd6Hj3Gf5Sa0We", &p),
+            ["high_entropy"]
+        );
+        for text in [
+            "sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "id 123e4567-e89b-12d3-a456-426614174000",
+            "AbstractSingletonProxyFactoryBean",
+            "the_quick_brown_fox_jumps_over",
+        ] {
+            assert!(kinds(text, &p).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn categories_can_be_turned_off_or_up() {
+        let text = format!("{} a@b.io", aws());
+        let off = Policy {
+            secrets: Act::Off,
+            pii: Act::Redact,
+            entropy: Act::Off,
+        };
+        assert_eq!(
+            apply(&text, &find(&text, &off), &off).unwrap(),
+            format!("{} [REDACTED:email]", aws())
+        );
+        assert_eq!(scrub(&text), "[REDACTED:aws_access_key] [REDACTED:email]");
+    }
+
+    #[test]
+    fn scanner_follows_a_key_across_strings() {
+        fn s_next(s: &mut Scanner, t: &str) -> (Option<String>, usize) {
+            let (out, hits) = s.next(t);
+            (out, hits.len())
+        }
+        let mut s = Scanner::new(Policy::default());
+        assert_eq!(
+            s_next(&mut s, "a -----BEGIN PRIVATE KEY-----\nMIIE"),
+            (Some("a [REDACTED:private_key]".into()), 1)
+        );
+        assert_eq!(
+            s_next(&mut s, "middle of the key"),
+            (Some("[REDACTED:private_key]".into()), 1)
+        );
+        assert_eq!(
+            s_next(&mut s, "tail\n-----END PRIVATE KEY----- done"),
+            (Some("[REDACTED:private_key] done".into()), 1)
+        );
+        assert_eq!(s_next(&mut s, "plain"), (None, 0));
+    }
+}

@@ -245,7 +245,7 @@ async fn enforce_redacts_and_audits() {
     );
     assert_eq!(
         r["findings"],
-        serde_json::json!([{"kind": "aws_access_key", "part": "user", "count": 1}])
+        serde_json::json!([{"kind": "aws_access_key", "category": "secret", "part": "user", "count": 1, "act": "redact"}])
     );
     assert_eq!(
         (r["model"].as_str(), r["status"].as_u64()),
@@ -383,7 +383,7 @@ async fn openai_route_with_a_prefix() {
     );
     assert_eq!(
         r["findings"],
-        serde_json::json!([{"kind": "aws_access_key", "part": "tool_call", "count": 1}])
+        serde_json::json!([{"kind": "aws_access_key", "category": "secret", "part": "tool_call", "count": 1, "act": "redact"}])
     );
     assert_eq!(r["answer"]["usage"]["input"], 11);
 }

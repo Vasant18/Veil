@@ -5,6 +5,6 @@
 pub mod answer;
 pub mod audit;
 pub mod config;
+pub mod detect;
 pub mod inspect;
 pub mod proxy;
-pub mod secrets;

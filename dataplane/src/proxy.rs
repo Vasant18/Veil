@@ -180,7 +180,7 @@ impl Proxy {
                 "the request body is compressed, and VEIL reads only plain bodies".into(),
             ))
         } else {
-            inspect::inspect(format, &raw, content_type)
+            inspect::inspect(format, &raw, content_type, &self.cfg.detect)
         };
         let send = match checked {
             Ok(Inspection {
@@ -252,7 +252,7 @@ impl Proxy {
             .headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok());
-        let watcher = Watcher::new(format, content_type);
+        let watcher = Watcher::new(format, content_type, self.cfg.detect);
         strip_hop_by_hop(&mut rparts.headers);
         rparts.headers.append(header::VIA, VIA);
         let audit = self.audit.clone();

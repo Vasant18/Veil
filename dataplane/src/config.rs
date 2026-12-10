@@ -20,6 +20,7 @@ use std::net::SocketAddr;
 use hyper::Uri;
 use serde::{Deserialize, Serialize};
 
+use crate::detect::Policy;
 use crate::inspect::Format;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -48,6 +49,8 @@ struct File {
     listen: Option<String>,
     mode: Option<Mode>,
     audit: Option<String>,
+    #[serde(default)]
+    detect: Policy,
     #[serde(default)]
     routes: Vec<RouteFile>,
 }
@@ -84,6 +87,8 @@ pub struct Config {
     pub listen: SocketAddr,
     pub mode: Mode,
     pub audit: String,
+    /// What to do with each category of finding, in requests and answers.
+    pub detect: Policy,
     pub routes: Vec<Route>,
 }
 
@@ -102,6 +107,7 @@ impl Config {
                 .map_err(|e| format!("listen {listen:?}: {e}"))?,
             mode: f.mode.unwrap_or_default(),
             audit: f.audit.unwrap_or_else(|| "-".into()),
+            detect: f.detect,
             routes: Vec::new(),
         };
         let routes = if f.routes.is_empty() {
@@ -235,6 +241,19 @@ mod tests {
             ("/", "/openaix/v1/messages")
         );
         assert_eq!(c.route("/openai").unwrap().1, "/");
+    }
+
+    #[test]
+    fn detect_policy() {
+        use crate::detect::{Act, Policy};
+        assert_eq!(Config::parse("").unwrap().detect, Policy::default());
+        let c = Config::parse("[detect]\npii = \"redact\"\nentropy = \"off\"").unwrap();
+        assert_eq!(
+            (c.detect.secrets, c.detect.pii, c.detect.entropy),
+            (Act::Redact, Act::Redact, Act::Off)
+        );
+        assert!(Config::parse("[detect]\npii = \"block\"").is_err());
+        assert!(Config::parse("[detect]\npasswords = \"redact\"").is_err());
     }
 
     #[test]

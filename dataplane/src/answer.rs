@@ -15,7 +15,8 @@ use pin_project_lite::pin_project;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::inspect::{Format, Found, Part};
+use crate::detect::{self, Policy};
+use crate::inspect::{Format, Found, Part, Tally};
 
 /// How much answer text is kept for scanning. Past it the answer still
 /// streams through in full; the summary says it was cut.
@@ -86,20 +87,10 @@ impl Summary {
         }
     }
 
-    fn finish(&mut self) {
-        let (_, kinds) = crate::secrets::redact(&self.text);
-        let mut findings: Vec<Found> = Vec::new();
-        for kind in kinds {
-            match findings.iter_mut().find(|f| f.kind == kind) {
-                Some(f) => f.count += 1,
-                None => findings.push(Found {
-                    kind,
-                    part: Part::Assistant,
-                    count: 1,
-                }),
-            }
-        }
-        self.findings = findings;
+    fn finish(&mut self, policy: &Policy) {
+        let mut tally = Tally::default();
+        tally.add(Part::Assistant, &detect::find(&self.text, policy));
+        self.findings = tally.done(policy);
     }
 }
 
@@ -122,12 +113,13 @@ enum Decoder {
 pub struct Watcher {
     decoder: Decoder,
     summary: Summary,
+    policy: Policy,
 }
 
 impl Watcher {
     /// new picks the decoder from the answer's Content-Type. Answers in an
     /// unknown format, or of another type, are only counted.
-    pub fn new(format: Option<Format>, content_type: Option<&str>) -> Self {
+    pub fn new(format: Option<Format>, content_type: Option<&str>, policy: Policy) -> Self {
         let ct = content_type.unwrap_or("");
         let decoder = match format {
             Some(format) if ct.starts_with("text/event-stream") => Decoder::Events {
@@ -145,6 +137,7 @@ impl Watcher {
         Watcher {
             decoder,
             summary: Summary::default(),
+            policy,
         }
     }
 
@@ -230,7 +223,7 @@ impl Watcher {
         if error.is_some() {
             self.summary.error = error;
         }
-        self.summary.finish();
+        self.summary.finish(&self.policy);
         self.summary
     }
 }
@@ -455,7 +448,7 @@ mod tests {
     use super::*;
 
     fn watch(format: Format, ct: &str, chunks: &[&str]) -> Summary {
-        let mut w = Watcher::new(Some(format), Some(ct));
+        let mut w = Watcher::new(Some(format), Some(ct), Policy::default());
         for c in chunks {
             w.feed(c.as_bytes());
         }
@@ -464,7 +457,7 @@ mod tests {
 
     #[test]
     fn anthropic_stream() {
-        let key = crate::secrets::tests::aws();
+        let key = crate::detect::tests::aws();
         let events = [
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5\",\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}\n\n",
             "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"the key is AKIA",
@@ -497,8 +490,10 @@ mod tests {
             s.findings,
             [Found {
                 kind: "aws_access_key",
+                category: detect::Category::Secret,
                 part: Part::Assistant,
-                count: 1
+                count: 1,
+                act: detect::Act::Redact,
             }]
         );
     }
@@ -558,12 +553,20 @@ mod tests {
             &["data: {\"type\":\"message_start\",\"message\":{}}\n\n"],
         );
         assert!(!s.complete, "a stream with no stop reason is not complete");
-        let mut w = Watcher::new(Some(Format::Anthropic), Some("text/event-stream"));
+        let mut w = Watcher::new(
+            Some(Format::Anthropic),
+            Some("text/event-stream"),
+            Policy::default(),
+        );
         w.feed(&vec![b'x'; MAX_LINE + 1]);
         let s = w.end(true, None);
         assert!(s.cut && !s.complete);
         // Many short data lines in one event are capped as one event.
-        let mut w = Watcher::new(Some(Format::Anthropic), Some("text/event-stream"));
+        let mut w = Watcher::new(
+            Some(Format::Anthropic),
+            Some("text/event-stream"),
+            Policy::default(),
+        );
         let line = format!("data: {}\n", "x".repeat(1000));
         for _ in 0..(MAX_LINE / 1000 + 10) {
             w.feed(line.as_bytes());

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::secrets::Scanner;
+use crate::detect::{self, Act, Category, Hit, Policy, Scanner};
 
 /// The API a request is written for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,12 +47,15 @@ pub enum Part {
     Other,
 }
 
-/// Found is one kind of secret in one part, and how often.
+/// Found is one kind of finding in one part, how often, and what enforce
+/// mode does with it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Found {
     pub kind: &'static str,
+    pub category: Category,
     pub part: Part,
     pub count: usize,
+    pub act: Act,
 }
 
 /// Inspection is what VEIL learned about one request body.
@@ -83,6 +86,7 @@ pub fn inspect(
     format: Option<Format>,
     body: &[u8],
     content_type: Option<&str>,
+    policy: &Policy,
 ) -> Result<Inspection, Refusal> {
     if body.is_empty() {
         return Ok(Inspection::default());
@@ -96,10 +100,10 @@ pub fn inspect(
         format.is_some() || ct.contains("json") || start.starts_with(['{', '[', '\u{feff}']);
     if parsed.is_err() && !must_be_json {
         let mut tally = Tally::default();
-        let (clean, found) = Scanner::default().next(text);
-        tally.add(Part::Other, &found);
+        let (clean, hits) = Scanner::new(*policy).next(text);
+        tally.add(Part::Other, &hits);
         return Ok(Inspection {
-            findings: tally.done(),
+            findings: tally.done(policy),
             enforced: clean.map(String::into_bytes),
             ..Default::default()
         });
@@ -120,7 +124,8 @@ pub fn inspect(
     };
     let mut walk = Walk {
         labels: Labels::new(format, &value),
-        scanner: Scanner::default(),
+        scanner: Scanner::new(*policy),
+        policy: *policy,
         tally: Tally::default(),
         path: Vec::new(),
     };
@@ -130,7 +135,7 @@ pub fn inspect(
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_string);
-    insp.findings = walk.tally.done();
+    insp.findings = walk.tally.done(policy);
     insp.enforced = Some(value.to_string().into_bytes());
     Ok(insp)
 }
@@ -230,6 +235,7 @@ impl Labels {
 struct Walk {
     labels: Labels,
     scanner: Scanner,
+    policy: Policy,
     tally: Tally,
     path: Vec<Seg>,
 }
@@ -253,9 +259,11 @@ impl Walk {
                 let mut changed = false;
                 // Keys can carry secrets too, so the object is rebuilt.
                 for (key, mut child) in std::mem::take(map) {
-                    let (clean, found) = crate::secrets::redact(&key);
-                    self.tally.add(self.labels.part(&self.path), &found);
-                    changed |= !found.is_empty();
+                    let hits = detect::find(&key, &self.policy);
+                    let clean = detect::apply(&key, &hits, &self.policy);
+                    self.tally.add(self.labels.part(&self.path), &hits);
+                    changed |= clean.is_some();
+                    let clean = clean.unwrap_or_else(|| key.clone());
                     self.path.push(Seg::Key(key));
                     changed |= self.value(&mut child);
                     self.path.pop();
@@ -282,8 +290,8 @@ impl Walk {
             }
             return changed;
         }
-        let (clean, found) = self.scanner.next(s);
-        self.tally.add(part, &found);
+        let (clean, hits) = self.scanner.next(s);
+        self.tally.add(part, &hits);
         match clean {
             Some(clean) => {
                 *s = clean;
@@ -295,22 +303,28 @@ impl Walk {
 }
 
 #[derive(Default)]
-struct Tally(HashMap<(&'static str, Part), usize>);
+pub(crate) struct Tally(HashMap<(&'static str, Category, Part), usize>);
 
 impl Tally {
-    fn add(&mut self, part: Part, kinds: &[&'static str]) {
-        for &k in kinds {
-            *self.0.entry((k, part)).or_default() += 1;
+    pub(crate) fn add(&mut self, part: Part, hits: &[Hit]) {
+        for h in hits {
+            *self.0.entry((h.kind, h.category, part)).or_default() += 1;
         }
     }
 
-    fn done(self) -> Vec<Found> {
+    pub(crate) fn done(self, policy: &Policy) -> Vec<Found> {
         let mut out: Vec<Found> = self
             .0
             .into_iter()
-            .map(|((kind, part), count)| Found { kind, part, count })
+            .map(|((kind, category, part), count)| Found {
+                kind,
+                category,
+                part,
+                count,
+                act: policy.act(category),
+            })
             .collect();
-        out.sort_by(|a, b| (a.part, a.kind).cmp(&(b.part, b.kind)));
+        out.sort_by(|a, b| (a.part, a.category, a.kind).cmp(&(b.part, b.category, b.kind)));
         out
     }
 }
@@ -318,7 +332,15 @@ impl Tally {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::tests::aws;
+    use crate::detect::tests::aws;
+
+    fn inspect_(
+        format: Option<Format>,
+        body: &[u8],
+        ct: Option<&str>,
+    ) -> Result<Inspection, Refusal> {
+        inspect(format, body, ct, &Policy::default())
+    }
 
     fn found(i: &Inspection) -> Vec<(&'static str, Part, usize)> {
         i.findings
@@ -338,7 +360,7 @@ mod tests {
               {{"role":"assistant","content":[{{"type":"text","text":"ok"}},{{"type":"tool_use","id":"t1","name":"read","input":{{"path":"{k}"}}}}]}},
               {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"file says {k}"}}]}}]}}"#
         );
-        let i = inspect(None, body.as_bytes(), Some("application/json")).unwrap();
+        let i = inspect_(None, body.as_bytes(), Some("application/json")).unwrap();
         assert_eq!(
             (i.model.as_deref(), i.stream, i.tools_offered),
             (Some("claude-opus-5"), true, 1)
@@ -372,7 +394,7 @@ mod tests {
               {{"role":"assistant","content":null,"tool_calls":[{{"id":"c1","type":"function","function":{{"name":"w","arguments":"{{\"key\":\"\\u0041KIA{tail}\"}}"}}}}]}},
               {{"role":"tool","tool_call_id":"c1","content":"done"}}]}}"#
         );
-        let i = inspect(Some(Format::Openai), body.as_bytes(), None).unwrap();
+        let i = inspect_(Some(Format::Openai), body.as_bytes(), None).unwrap();
         assert_eq!(found(&i), [("aws_access_key", Part::ToolCall, 1)]);
         let out: Value = serde_json::from_slice(&i.enforced.unwrap()).unwrap();
         assert_eq!(
@@ -383,7 +405,7 @@ mod tests {
 
     #[test]
     fn plain_text_with_nothing_found_goes_as_it_is() {
-        let i = inspect(None, b"hello", Some("text/plain")).unwrap();
+        let i = inspect_(None, b"hello", Some("text/plain")).unwrap();
         assert!(i.findings.is_empty() && i.enforced.is_none());
     }
 
@@ -394,11 +416,11 @@ mod tests {
             format!(r#"{{"content":"\u0041KIA{tail}",}}"#),
             format!(r#"["\u0041KIA{tail}""#),
         ] {
-            assert!(inspect(None, body.as_bytes(), None).is_err(), "{body}");
+            assert!(inspect_(None, body.as_bytes(), None).is_err(), "{body}");
         }
-        assert!(inspect(None, &[0xff, 0xfe], None).is_err());
-        assert!(inspect(None, b"not json", Some("application/json")).is_err());
-        let plain = inspect(
+        assert!(inspect_(None, &[0xff, 0xfe], None).is_err());
+        assert!(inspect_(None, b"not json", Some("application/json")).is_err());
+        let plain = inspect_(
             None,
             format!("text {}", aws()).as_bytes(),
             Some("text/plain"),
@@ -413,7 +435,7 @@ mod tests {
             r#"{{"messages":[{{"role":"user","content":"{}","content":"hi"}}]}}"#,
             aws()
         );
-        let i = inspect(None, body.as_bytes(), None).unwrap();
+        let i = inspect_(None, body.as_bytes(), None).unwrap();
         // The parser kept "hi" and found nothing; what enforce mode sends is
         // exactly that tree, so the key in the dropped copy never leaves.
         assert!(i.findings.is_empty());
@@ -428,15 +450,15 @@ mod tests {
         let tail = &aws()[4..];
         let escaped = format!(r#"{{"content":"\u0041KIA{tail}"}}"#);
         // JSON is scanned as JSON whatever the Content-Type says.
-        let i = inspect(None, escaped.as_bytes(), Some("text/plain")).unwrap();
+        let i = inspect_(None, escaped.as_bytes(), Some("text/plain")).unwrap();
         assert_eq!(found(&i), [("aws_access_key", Part::Other, 1)]);
         // A byte-order mark, a Content-Type in capitals, or a known API
         // route: broken JSON is refused, never scanned as raw text.
         let broken = format!(r#"{{"content":"\u0041KIA{tail}","#);
-        assert!(inspect(None, format!("\u{feff}{escaped}").as_bytes(), None).is_err());
-        assert!(inspect(None, broken.as_bytes(), Some("Application/JSON")).is_err());
+        assert!(inspect_(None, format!("\u{feff}{escaped}").as_bytes(), None).is_err());
+        assert!(inspect_(None, broken.as_bytes(), Some("Application/JSON")).is_err());
         assert!(
-            inspect(
+            inspect_(
                 Some(Format::Anthropic),
                 format!("x={tail}").as_bytes(),
                 Some("text/plain")
@@ -444,7 +466,7 @@ mod tests {
             .is_err()
         );
         // A secret in the model field does not reach the audit log.
-        let i = inspect(None, format!(r#"{{"model":"{}"}}"#, aws()).as_bytes(), None).unwrap();
+        let i = inspect_(None, format!(r#"{{"model":"{}"}}"#, aws()).as_bytes(), None).unwrap();
         assert_eq!(i.model.as_deref(), Some("[REDACTED:aws_access_key]"));
     }
 

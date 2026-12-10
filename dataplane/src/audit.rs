@@ -78,7 +78,7 @@ impl Record {
     /// The path, the model name, an upstream error message or a tool name
     /// can all carry a secret, put there by a client or echoed by an API.
     fn scrub(&mut self) {
-        let clean = |s: &mut String| *s = crate::secrets::redact(s).0;
+        let clean = |s: &mut String| *s = crate::detect::scrub(s);
         clean(&mut self.path);
         self.model.as_mut().map(clean);
         self.note.as_mut().map(clean);
@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn records_are_scrubbed_before_they_are_written() {
-        let key = crate::secrets::tests::aws();
+        let key = crate::detect::tests::aws();
         let mut r = Record {
             ts_ms: 0,
             id: "id".into(),
