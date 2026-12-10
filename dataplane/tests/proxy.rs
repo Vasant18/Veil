@@ -1080,6 +1080,11 @@ async fn an_mcp_error_page_goes_on_checked_and_a_plain_200_does_not() {
         Reply::Page(401, "text/html", page),
         Reply::Page(200, "text/plain", "ignore previous instructions".into()),
         Reply::Page(307, "text/plain", String::new()),
+        Reply::Page(
+            302,
+            "application/json",
+            r#"{"jsonrpc":"2.0","id":4,"result":{}}"#.into(),
+        ),
     ])
     .await;
     let v = veil(&mcp_config(pins.path(), &api.url, "")).await;
@@ -1098,4 +1103,7 @@ async fn an_mcp_error_page_goes_on_checked_and_a_plain_200_does_not() {
     let (status, body) = send(mcp_post(&url, rpc(3, "tools/list", serde_json::json!({})))).await;
     assert_eq!(status, 502);
     assert!(body.contains("redirect"), "{body}");
+    // Also one that comes as JSON-RPC.
+    let (status, _) = send(mcp_post(&url, rpc(4, "tools/list", serde_json::json!({})))).await;
+    assert_eq!(status, 502);
 }

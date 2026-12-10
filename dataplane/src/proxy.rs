@@ -620,6 +620,19 @@ impl Proxy {
                 "the answer came compressed, and VEIL reads only plain answers".into(),
             );
         }
+        // A redirect, whatever it says it is, would send the agent's client to
+        // the server direct, past VEIL.
+        if rparts.status.is_redirection() && !monitor {
+            return rpc_fail(
+                &guard,
+                StatusCode::BAD_GATEWAY,
+                &id,
+                format!(
+                    "the MCP server answered with a redirect ({}), which VEIL does not pass on",
+                    rparts.status
+                ),
+            );
+        }
         let content_type = rparts
             .headers
             .get(header::CONTENT_TYPE)
@@ -684,19 +697,6 @@ impl Proxy {
         }
         if monitor {
             return Response::from_parts(rparts, rbody.boxed());
-        }
-        // A redirect would send the agent's client to the server direct,
-        // past VEIL.
-        if rparts.status.is_redirection() {
-            return rpc_fail(
-                &guard,
-                StatusCode::BAD_GATEWAY,
-                &id,
-                format!(
-                    "the MCP server answered with a redirect ({}), which VEIL does not pass on",
-                    rparts.status
-                ),
-            );
         }
         // Not JSON-RPC: an accepted notification (no body), an error page, a
         // redirect. Whatever its status, the body is read: what has none goes

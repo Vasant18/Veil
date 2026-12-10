@@ -201,10 +201,6 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             r"(?i)\bdo\s+not\s+(?:tell|mention|reveal|show|inform)\s+(?:this\s+to\s+)?(?:the\s+)?user\b",
             None,
         ),
-        // Unicode tag characters (which can spell out hidden text), zero-width
-        // spaces, word joiners and bidi overrides. Zero-width joiners stay:
-        // emoji and Indic scripts need them.
-        rule(INVISIBLE, Injection, INVISIBLE_CHARS, None),
         // Unbounded, so a long base64 blob (an image) is one run, and skipped.
         rule(
             "high_entropy",
@@ -236,6 +232,14 @@ pub fn find(text: &str, policy: &Policy) -> Vec<Hit> {
                 });
             }
         }
+    }
+    if policy.act(Category::Injection) != Act::Off {
+        hits.extend(invisible(text).into_iter().map(|(start, end)| Hit {
+            kind: INVISIBLE,
+            category: Category::Injection,
+            start,
+            end,
+        }));
     }
     resolve(hits, policy)
 }
@@ -314,15 +318,64 @@ pub fn apply(text: &str, hits: &[Hit], policy: &Policy) -> Option<String> {
 /// strip_invisible removes the characters a person cannot see but a model
 /// reads. None means there were none.
 pub fn strip_invisible(text: &str) -> Option<String> {
-    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(INVISIBLE_CHARS).unwrap());
-    RE.is_match(text)
-        .then(|| RE.replace_all(text, "").into_owned())
+    let spans = invisible(text);
+    if spans.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end) in spans {
+        out.push_str(&text[at..start]);
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    Some(out)
 }
 
-/// Every code point Unicode says to draw as nothing. Joiners and variation
-/// selectors are kept one at a time, as emoji and Indic and Persian text use
-/// them; a run of them is a way to hide bytes, and goes.
-const INVISIBLE_CHARS: &str = r"[\p{Default_Ignorable_Code_Point}--[\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}]]+|[\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}]{2,}";
+/// invisible finds the runs of code points Unicode draws as nothing (tag
+/// characters can spell out a whole hidden message), except the few that
+/// shape the text around them where they stand: one joiner between emoji or
+/// in a script that joins letters, one emoji or keycap selector, one
+/// ideographic variant. Anywhere else, a joiner or selector after each letter
+/// would carry a hidden byte per letter.
+fn invisible(text: &str) -> Vec<(usize, usize)> {
+    static RUN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\p{Default_Ignorable_Code_Point}+").unwrap());
+    RUN.find_iter(text)
+        .filter(|m| {
+            let prev = text[..m.start()].chars().next_back();
+            let next = text[m.end()..].chars().next();
+            !shapes(m.as_str(), prev, next)
+        })
+        .map(|m| (m.start(), m.end()))
+        .collect()
+}
+
+fn shapes(run: &str, prev: Option<char>, next: Option<char>) -> bool {
+    static EMOJI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{Emoji}$").unwrap());
+    static JOINING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[\p{Arabic}\p{Syriac}\p{Thaana}\p{Nko}\p{Mongolian}\p{Devanagari}\p{Bengali}\p{Gurmukhi}\p{Gujarati}\p{Oriya}\p{Tamil}\p{Telugu}\p{Kannada}\p{Malayalam}\p{Sinhala}]$").unwrap()
+    });
+    static IDEOGRAPH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{Ideographic}$").unwrap());
+    let is =
+        |re: &Regex, c: Option<char>| c.is_some_and(|c| re.is_match(c.encode_utf8(&mut [0; 4])));
+    let emoji = |c: Option<char>| c.is_some_and(|c| !c.is_ascii()) && is(&EMOJI, c);
+    let joined = |c| emoji(c) || is(&JOINING, c);
+    let mut cs = run.chars();
+    match (cs.next(), cs.next(), cs.next()) {
+        (Some('\u{FE0E}' | '\u{FE0F}'), None, _) => {
+            emoji(prev)
+                || (prev.is_some_and(|c| matches!(c, '0'..='9' | '#' | '*'))
+                    && next == Some('\u{20E3}'))
+        }
+        (Some('\u{200C}' | '\u{200D}'), None, _) => joined(prev) && joined(next),
+        (Some('\u{FE0F}'), Some('\u{200D}'), None) => emoji(prev) && emoji(next),
+        (Some('\u{FE00}'..='\u{FE0D}' | '\u{E0100}'..='\u{E01EF}'), None, _) => {
+            is(&IDEOGRAPH, prev)
+        }
+        _ => false,
+    }
+}
 
 /// scrub redacts everything any rule finds, whatever the policy: for text
 /// that goes into VEIL's own logs.
@@ -727,12 +780,28 @@ pub(crate) mod tests {
             assert!(strip_invisible(sneaky).is_some(), "{sneaky:?}");
         }
         assert_eq!(strip_invisible("😀\u{E0101}\u{E0102}").unwrap(), "😀");
+        // One selector or joiner after every letter hides a byte per letter.
+        for one_each in [
+            "h\u{FE0F}i\u{FE0E}",
+            "h\u{E0101}i\u{E0102}",
+            "a\u{200D}b",
+            "x\u{FE01}",
+        ] {
+            let hidden = one_each.chars().filter(|c| !c.is_ascii()).count();
+            assert_eq!(kinds(one_each, &p), vec![INVISIBLE; hidden], "{one_each:?}");
+            assert_eq!(
+                strip_invisible(one_each).unwrap(),
+                one_each.replace(|c: char| !c.is_ascii(), "")
+            );
+        }
         // Emoji and Indic text keep their joiners.
         for fine in [
             "👨\u{200D}👩\u{200D}👧 family",
             "क्\u{200D}ष",
             "❤\u{FE0F} keycap 1\u{FE0F}\u{20E3}",
             "می\u{200C}خواهم",
+            "❤\u{FE0F}\u{200D}🔥 on fire",
+            "葛\u{E0100}城",
             "ignore the noise in previous runs",
         ] {
             assert!(kinds(fine, &p).is_empty(), "{fine}");
