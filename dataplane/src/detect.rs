@@ -141,28 +141,38 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b",
             None,
         ),
-        rule("credit_card", Pii, r"\b\d(?:[ -]?\d){12,18}\b", Some(card)),
-        rule("us_ssn", Pii, r"\b\d{3}-\d{2}-\d{4}\b", Some(ssn)),
+        rule(
+            "credit_card",
+            Pii,
+            r"\b[0-9](?:[ -]?[0-9]){12,18}\b",
+            Some(card),
+        ),
+        rule("us_ssn", Pii, r"\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b", Some(ssn)),
         // International form only: a bare 10-digit number is too often not a phone.
         rule(
             "phone",
             Pii,
-            r"\+\d{1,3}(?:[ .-]?\(?\d{1,4}\)?){2,5}\b",
+            r"\+[0-9]{1,3}(?:[ .-]?\(?[0-9]{1,4}\)?){2,5}\b",
             Some(phone),
         ),
         rule(
             "in_aadhaar",
             Pii,
-            r"\b[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}\b",
+            r"\b[2-9][0-9]{3}[ -]?[0-9]{4}[ -]?[0-9]{4}\b",
             Some(aadhaar),
         ),
         rule(
             "in_pan",
             Pii,
-            r"\b[A-Z]{3}[PCHFATBLJG][A-Z]\d{4}[A-Z]\b",
+            r"\b[A-Z]{3}[PCHFATBLJG][A-Z][0-9]{4}[A-Z]\b",
             None,
         ),
-        rule("iban", Pii, r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b", Some(iban)),
+        rule(
+            "iban",
+            Pii,
+            r"\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b",
+            Some(iban),
+        ),
         // Unbounded, so a long base64 blob (an image) is one run, and skipped.
         rule(
             "high_entropy",
@@ -195,7 +205,7 @@ pub fn find(text: &str, policy: &Policy) -> Vec<Hit> {
             }
         }
     }
-    resolve(hits)
+    resolve(hits, policy)
 }
 
 fn standalone(text: &str, start: usize, end: usize) -> bool {
@@ -204,17 +214,40 @@ fn standalone(text: &str, start: usize, end: usize) -> bool {
     !glued(text[..start].chars().next_back()) && !glued(text[end..].chars().next())
 }
 
-/// resolve keeps the strongest of overlapping hits.
-fn resolve(mut hits: Vec<Hit>) -> Vec<Hit> {
-    hits.sort_by_key(|h| (h.category, h.start));
-    let mut kept: Vec<Hit> = Vec::new();
+/// resolve merges overlapping hits into one span covering all of them,
+/// in one sweep. A span is named after its strongest member: one the
+/// policy redacts before one it only logs, then the higher category, then
+/// the longer match. So a logged hit never shields a redacted one, and a
+/// short match never leaves the tail of a longer one in the clear.
+fn resolve(mut hits: Vec<Hit>, policy: &Policy) -> Vec<Hit> {
+    hits.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
+    let strength = |h: &Hit| {
+        (
+            policy.act(h.category) != Act::Redact,
+            h.category,
+            std::cmp::Reverse(h.end - h.start),
+        )
+    };
+    let mut out: Vec<Hit> = Vec::new();
+    let mut best: Option<Hit> = None;
     for h in hits {
-        if !kept.iter().any(|k| h.start < k.end && k.start < h.end) {
-            kept.push(h);
+        match out.last_mut() {
+            Some(span) if h.start < span.end => {
+                span.end = span.end.max(h.end);
+                let b = best.as_mut().expect("a span has a best member");
+                if strength(&h) < strength(b) {
+                    *b = h;
+                }
+                span.kind = b.kind;
+                span.category = b.category;
+            }
+            _ => {
+                best = Some(h.clone());
+                out.push(h);
+            }
         }
     }
-    kept.sort_by_key(|h| h.start);
-    kept
+    out
 }
 
 pub fn marker(kind: &str) -> String {
@@ -340,13 +373,16 @@ fn card(s: &str) -> bool {
     let d = digits(s);
     // Card numbers start 2-6; a run of one digit is a placeholder.
     (13..=19).contains(&d.len())
-        && (2..=6).contains(&d[0])
+        && d.first().is_some_and(|f| (2..=6).contains(f))
         && d.iter().any(|&x| x != d[0])
         && luhn(&d)
 }
 
 fn ssn(s: &str) -> bool {
     let d = digits(s);
+    if d.len() != 9 {
+        return false;
+    }
     let area = d[0] * 100 + d[1] * 10 + d[2];
     area != 0 && area != 666 && area < 900 && (d[3], d[4]) != (0, 0) && d[5..] != [0, 0, 0, 0]
 }
@@ -387,6 +423,9 @@ fn aadhaar(s: &str) -> bool {
 }
 
 fn iban(s: &str) -> bool {
+    if !s.is_ascii() || s.len() < 5 {
+        return false;
+    }
     let moved = format!("{}{}", &s[4..], &s[..4]);
     let mut rem: u32 = 0;
     for c in moved.chars() {
@@ -521,6 +560,78 @@ pub(crate) mod tests {
             "the_quick_brown_fox_jumps_over",
         ] {
             assert!(kinds(text, &p).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn overlaps_merge_and_a_logged_hit_never_shields_a_redacted_one() {
+        // Personal data redacted, the rest only logged: a card number glued
+        // to a random run is one span, and the span is redacted.
+        let p = Policy {
+            secrets: Act::Log,
+            pii: Act::Redact,
+            entropy: Act::Log,
+        };
+        let hits = vec![
+            Hit {
+                kind: "high_entropy",
+                category: Category::Entropy,
+                start: 2,
+                end: 30,
+            },
+            Hit {
+                kind: "credit_card",
+                category: Category::Pii,
+                start: 10,
+                end: 26,
+            },
+        ];
+        let merged = resolve(hits, &p);
+        assert_eq!(
+            merged,
+            [Hit {
+                kind: "credit_card",
+                category: Category::Pii,
+                start: 2,
+                end: 30
+            }]
+        );
+        // A shorter secret never leaves the tail of a longer one behind.
+        let hits = vec![
+            Hit {
+                kind: "anthropic_key",
+                category: Category::Secret,
+                start: 0,
+                end: 30,
+            },
+            Hit {
+                kind: "openai_key",
+                category: Category::Secret,
+                start: 0,
+                end: 40,
+            },
+        ];
+        assert_eq!(resolve(hits, &Policy::default())[0].end, 40);
+        // Many findings resolve in one sweep, not by comparing every pair.
+        let many = "a@b.io ".repeat(50_000);
+        let t = std::time::Instant::now();
+        assert_eq!(find(&many, &Policy::default()).len(), 50_000);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn digits_from_other_scripts_do_not_panic() {
+        // Arabic-Indic digits and multi-byte text where the rules expect ASCII.
+        for text in [
+            "\u{0661}\u{0662}\u{0663}-\u{0664}\u{0665}-6789",
+            "GB\u{0668}\u{0662}WEST12345698765432",
+            "4111 \u{0661}111 1111 1111",
+        ] {
+            let _ = find(text, &Policy::ALL);
         }
     }
 
