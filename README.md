@@ -71,6 +71,30 @@ The data plane (`dataplane/`):
 | Routes like `/openai` and `/openaix` | Matched by whole path segments, longest prefix first, and the prefix is stripped | `routes_match_whole_segments_longest_first` |
 | Listening beyond localhost, or sending keys over plain http to another host | Allowed, with a warning at start; a key in the upstream's query string is an error | `mistakes_are_errors_or_warnings` |
 
+Detectors, answers and limits (milestone 2):
+
+| Failure | Behaviour | Test |
+|---|---|---|
+| Personal data in a prompt or an answer: emails, card numbers, US SSNs, international phone numbers, Aadhaar and PAN numbers, IBANs | Found and, by default, logged rather than redacted (`[detect] pii = "redact"` to redact). Each kind is checked beyond its shape (Luhn, Verhoeff, mod 97), and a number glued to letters or dashes (a UUID's last group) does not count | `personal_data_is_checked_beyond_its_shape`, `logged_findings_do_not_count_as_redactions` |
+| A key in no known format | Long runs with both cases, digits and high entropy are flagged `high_entropy` (logged by default); hex hashes, UUIDs, joined words and base64 blobs over 512 bytes are not | `entropy_finds_unknown_keys_but_not_hashes_or_words` |
+| Two findings over the same text | Merged into one span in a single sweep; it is redacted if any of them is set to redact, so a logged hit never shields a redacted one and a short match never leaves a longer one's tail | `overlaps_merge_and_a_logged_hit_never_shields_a_redacted_one` |
+| Digits from other scripts where a rule expects ASCII | Rules match ASCII digits only and every check is total; a detector that panicked anyway would refuse the request (500) and still log it | `digits_from_other_scripts_do_not_panic` |
+| The model writes a secret, split across two events, or across network reads | Enforce mode rewrites the stream: each content block goes through a holdback that sends what is safe and holds the last 64 characters plus any key-like run still being written. The key is redacted before any of it is sent, and the rest arrives intact | `a_key_split_anywhere_never_leaves_and_the_rest_arrives_intact`, `anthropic_stream_is_redacted_across_events_and_network_reads`, `enforce_redacts_a_secret_the_model_streams` |
+| The model writes a private key | The marker goes out at its BEGIN line, and everything to its END line is dropped as it arrives | `a_private_key_is_cut_from_its_begin_line_to_its_end_line` |
+| A key in streamed tool-call JSON, behind an escape (`\u0041KIA`, or right after `\n`) | The fragments are decoded with a map back to the raw bytes; a hold never splits an escape | `tool_input_json_is_matched_decoded` |
+| A secret that never ends | Past 8 KiB held, its marker goes out and the rest of the run is dropped, rather than holding it without end | `a_secret_that_never_ends_is_cut_off_not_held_forever` |
+| OpenAI `n > 1` | Every choice is held and redacted on its own | `every_choice_is_redacted_when_n_is_more_than_one` |
+| A whole JSON answer | Read whole (up to 16 MiB), redacted string by string, sent with a new Content-Length | `enforce_redacts_a_whole_json_answer`, `a_whole_reply_is_redacted_but_thinking_is_not` |
+| A secret inside a thinking block | Passed untouched and logged: Claude signs thinking blocks and checks them when the agent sends them back, so an edited one would break the conversation | `thinking_passes_untouched` |
+| A streamed event that never ends | The stream stops with an error event: what cannot be checked is not sent | `an_event_that_never_ends_stops_the_stream` |
+| A key sending too many requests, or spending too many tokens | 429 with `Retry-After`, per key fingerprint (12 hex digits of its SHA-256; the key itself is never kept). Requests per minute from a token bucket; tokens per minute and per day from what answers report | `a_key_over_its_limits_gets_429_and_others_do_not`, `requests_per_minute_allow_a_burst_then_refill`, `tokens_are_settled_from_the_answer_and_refused_until_the_window_turns` |
+| Many requests at once, before any has reported its tokens | Each reserves an estimate (its size and its `max_tokens`) before the call; new ones are refused while spent and reserved tokens fill the window | `requests_in_flight_count_against_the_budget` |
+| An answer VEIL cannot read, on a path it does not parse | Usage is read from any JSON or stream answer; one that reports none spends its estimate | `an_answer_with_no_usage_spends_the_estimate`, `an_answer_in_no_known_format_still_counts_its_tokens` |
+| A junk key in `x-api-key` and the real one in `Authorization`, to dodge the count | Two different keys in one request are refused (400) | `two_different_keys_in_one_request_are_refused`, `keys_are_fingerprinted_and_two_keys_are_refused` |
+| A flood of made-up keys to push a real key's state out of the table | The table has a hard size; keys the upstream never accepted are forgotten first | `made_up_keys_cannot_push_out_a_real_one` |
+| A model you did not allow, nested in a batch, or no model at all | Every `model` the body names must be on `allow_models`, and a POST to a known API must name one (403) | `only_allowed_models_go_through`, `the_allow_list_covers_every_model_and_calls_that_name_none` |
+| Monitor mode and limits | Nothing is refused; the record says `would_limit` | `monitor_mode_only_notes_a_key_over_its_limit` |
+
 The one-file version (`learn/`):
 
 | Failure | Behaviour | Test |
@@ -120,6 +144,30 @@ One audit line per call:
 
 `learn/` runs the same way: `cargo run -p veil-learn`.
 
+Detection, limits and models, in the same config file:
+
+```toml
+allow_models = ["claude-opus-5", "claude-sonnet-*", "gpt-5*"]
+
+[detect]                  # each one redact, log or off
+secrets = "redact"        # default
+pii = "log"               # default: your own email in a prompt is usually meant
+entropy = "log"           # default: a hash is not a key
+
+[limits]                  # per API key, across routes
+requests_per_minute = 60
+tokens_per_minute = 200000
+tokens_per_day = 5000000
+```
+
+**What milestone 2 does not do yet:** limits live in one process, so two
+VEIL instances each allow the full budget (the control plane, milestone 5,
+shares them). In enforce mode a streamed answer reaches the agent about 64
+characters behind the model, and tool-call fragments are held to the end
+of their block. Thinking blocks are logged, never redacted. Personal data
+covers the formats above, not names or addresses; that is for the
+classifier in milestone 4.
+
 ## Tests
 
 ```sh
@@ -133,7 +181,7 @@ cargo clippy --all-targets -- -D warnings
 |---|---|---|
 | 0 | **learn/** (done): one-file proxy that redacts secrets from requests and streams answers back | Rust |
 | 1 | **Data plane core** (done): both API formats, labelled parts, streamed passthrough with the answer decoded on the side, monitor mode, JSONL audit, routes, graceful shutdown | Rust |
-| 2 | **Deterministic detectors**: secrets and personal data in and out (redacting a streamed answer without stalling it), token budgets and rate limits per key, model allowlist | Rust |
+| 2 | **Detectors, answers, limits** (done): personal data and random-looking strings beside secrets, each redact, log or off; answers redacted as they stream; requests and tokens limited per key; a model allowlist | Rust |
 | 3 | **MCP firewall**: `veil mcp wrap -- <server>` and an HTTP proxy; tool pinning against rug pulls, CEL rules on tool calls, scanning tool results | Rust |
 | 4 | **ML detection**: an in-process prompt-injection classifier, scored on prompts and above all on tool results | Rust |
 | 5 | **Control plane**: versioned policies, pushed over gRPC, audit ingest, `veilctl`, dry-run against recorded traffic | Go |

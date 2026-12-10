@@ -4,6 +4,18 @@ listen = "127.0.0.1:8787"   # localhost only: requests carry the agents' API key
 mode = "monitor"            # start here: forward unchanged, log what enforce would do
 audit = "veil-audit.jsonl"  # "-" for stdout
 
+# allow_models = ["claude-opus-5", "claude-sonnet-*"]   # any model if unset
+
+[detect]                    # each one redact, log or off
+secrets = "redact"
+pii = "log"
+entropy = "log"
+
+[limits]                    # per API key; remove a line for no limit
+requests_per_minute = 60
+tokens_per_minute = 200000
+tokens_per_day = 5000000
+
 # OpenAI-compatible servers under a prefix, which is stripped:
 # OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1 → https://api.openai.com/v1/...
 [[routes]]
