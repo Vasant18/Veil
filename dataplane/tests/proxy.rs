@@ -598,3 +598,151 @@ async fn enforce_redacts_a_whole_json_answer() {
     assert_eq!(out["content"][0]["text"], "key [REDACTED:aws_access_key]");
     assert_eq!(v.records(1).await[0]["answer"]["redacted"], 1);
 }
+
+fn post_key(url: &str, key: &str, body: &str) -> Request<Full<Bytes>> {
+    let mut r = post(url, body.to_string());
+    r.headers_mut().insert("x-api-key", key.parse().unwrap());
+    r
+}
+
+#[tokio::test]
+async fn a_key_over_its_limits_gets_429_and_others_do_not() {
+    let api = fake_api((0..10).map(|_| Reply::Json(ANSWER.into())).collect()).await;
+    let v = veil(&format!(
+        "[limits]\nrequests_per_minute = 2\ntokens_per_minute = 60\n{}",
+        route("/", &api.url, "auto")
+    ))
+    .await;
+    let url = format!("{}/v1/messages", v.url);
+    let c = client();
+    // The answer reports 34 tokens: two answers pass the 60-token minute.
+    for _ in 0..2 {
+        let r = c.request(post_key(&url, "key-a", "{}")).await.unwrap();
+        assert_eq!(r.status(), 200);
+        r.into_body().collect().await.unwrap();
+    }
+    v.records(2).await;
+    let r = c.request(post_key(&url, "key-a", "{}")).await.unwrap();
+    assert_eq!(r.status(), 429);
+    let wait: u64 = r.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&wait), "retry-after {wait}");
+    let err: Value =
+        serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err["error"]["type"], "veil_rate_limited");
+    // Another key has its own budget.
+    assert_eq!(
+        c.request(post_key(&url, "key-b", "{}"))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let rs = v.records(4).await;
+    let limited = rs
+        .iter()
+        .find(|r| r["action"] == "limited")
+        .expect("a limited record");
+    assert!(
+        limited["note"]
+            .as_str()
+            .unwrap()
+            .contains("tokens per minute"),
+        "{limited}"
+    );
+    assert_eq!(
+        limited["key"], rs[0]["key"],
+        "the same key is recognised by its fingerprint"
+    );
+    assert_ne!(rs[0]["key"], "none");
+    assert!(!v.audit_text().contains("key-a"), "a key reached the log");
+    assert_eq!(
+        api.seen.lock().unwrap().len(),
+        3,
+        "the limited request reached the API"
+    );
+}
+
+#[tokio::test]
+async fn monitor_mode_only_notes_a_key_over_its_limit() {
+    let api = fake_api((0..3).map(|_| Reply::Json(ANSWER.into())).collect()).await;
+    let v = veil(&format!(
+        "mode = \"monitor\"\n[limits]\nrequests_per_minute = 1\n{}",
+        route("/", &api.url, "auto")
+    ))
+    .await;
+    let url = format!("{}/v1/messages", v.url);
+    for _ in 0..2 {
+        let r = client().request(post_key(&url, "k", "{}")).await.unwrap();
+        assert_eq!(r.status(), 200);
+        r.into_body().collect().await.unwrap();
+    }
+    let rs = v.records(2).await;
+    assert_eq!(
+        (rs[0]["action"].as_str(), rs[1]["action"].as_str()),
+        (Some("forwarded"), Some("would_limit"))
+    );
+}
+
+#[tokio::test]
+async fn only_allowed_models_go_through() {
+    let api = fake_api(vec![Reply::Json(ANSWER.into())]).await;
+    let v = veil(&format!(
+        "allow_models = [\"claude-sonnet-*\"]\n{}",
+        route("/", &api.url, "auto")
+    ))
+    .await;
+    let url = format!("{}/v1/messages", v.url);
+    let r = client()
+        .request(post(&url, r#"{"model":"claude-opus-5","messages":[]}"#))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = client()
+        .request(post(&url, r#"{"model":"claude-sonnet-5","messages":[]}"#))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    r.into_body().collect().await.unwrap();
+    let rs = v.records(2).await;
+    assert_eq!(rs[0]["action"], "refused");
+    assert!(
+        rs[0]["note"]
+            .as_str()
+            .unwrap()
+            .contains("claude-opus-5 is not on this VEIL's allow list")
+    );
+}
+
+#[tokio::test]
+async fn logged_findings_do_not_count_as_redactions() {
+    // Personal data is logged by default: the request goes through as it
+    // was, and the record says what was seen.
+    let api = fake_api(vec![Reply::Json(ANSWER.into())]).await;
+    let v = veil(&route("/", &api.url, "auto")).await;
+    let body = r#"{"messages":[{"role":"user","content":"mail vessey@example.com the report"}]}"#;
+    let r = client()
+        .request(post(&format!("{}/v1/messages", v.url), body))
+        .await
+        .unwrap();
+    r.into_body().collect().await.unwrap();
+    assert!(
+        String::from_utf8(api.last().body)
+            .unwrap()
+            .contains("vessey@example.com")
+    );
+    let rec = &v.records(1).await[0];
+    assert_eq!(rec["action"], "forwarded");
+    assert_eq!(
+        rec["findings"],
+        serde_json::json!([{"kind": "email", "category": "pii", "part": "user", "count": 1, "act": "log"}])
+    );
+    assert!(
+        !v.audit_text().contains("vessey@example.com"),
+        "the address itself reached the log"
+    );
+}

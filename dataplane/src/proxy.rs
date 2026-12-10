@@ -18,15 +18,18 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
 
-use crate::answer::{Watched, Watcher};
+use crate::answer::{Summary, Watched, Watcher};
 use crate::audit::{Action, Audit, Record, now_ms};
 use crate::config::{Config, Mode, Route};
 use crate::detect::Act;
 use crate::inspect::{self, Inspection};
+use crate::limits::{self, Limiter, Verdict};
 use crate::rewrite::{self, MAX_REPLY, Rewritten};
 
 /// Requests bigger than this are refused, so one call cannot exhaust memory.
 pub const MAX_BODY: usize = 10 << 20;
+const FAILED: &str = "VEIL failed while checking this request";
+
 /// How long in-flight answers get to finish after a shutdown signal.
 pub const DRAIN: Duration = Duration::from_secs(30);
 
@@ -41,21 +44,24 @@ pub struct Proxy {
     cfg: Config,
     client: Upstream,
     audit: Audit,
+    limiter: Arc<Limiter>,
 }
 
 /// Fail is a request VEIL answers itself.
 struct Fail {
     status: StatusCode,
     msg: String,
-    /// The request was refused, not just failed upstream.
-    refused: bool,
+    /// What VEIL did, when it is more than passing on an upstream failure.
+    action: Option<Action>,
+    retry_after: Option<Duration>,
 }
 
 fn refuse(status: StatusCode, msg: impl Into<String>) -> Fail {
     Fail {
         status,
         msg: msg.into(),
-        refused: true,
+        action: Some(Action::Refused),
+        retry_after: None,
     }
 }
 
@@ -70,6 +76,7 @@ impl Proxy {
             .enable_http1()
             .wrap_connector(http);
         Arc::new(Proxy {
+            limiter: Arc::new(Limiter::new(cfg.limits)),
             cfg,
             client: Client::builder(TokioExecutor::new()).build(tls),
             audit,
@@ -87,6 +94,7 @@ impl Proxy {
             // Never the query string: keys are sometimes passed in it.
             path: req.uri().path().to_string(),
             mode: self.cfg.mode,
+            key: limits::key_id(req.headers()),
             action: Action::Forwarded,
             model: None,
             stream: false,
@@ -106,8 +114,8 @@ impl Proxy {
                 resp
             }
             Err(f) => {
-                if f.refused {
-                    rec.action = Action::Refused;
+                if let Some(a) = f.action {
+                    rec.action = a;
                 }
                 rec.status = Some(f.status.as_u16());
                 rec.note = Some(f.msg.clone());
@@ -115,10 +123,10 @@ impl Proxy {
                 self.audit.log(rec);
                 eprintln!("veil: {}: {}", f.status, f.msg);
                 // Shaped so both the Anthropic and the OpenAI SDKs can read it.
-                let kind = if f.refused {
-                    "veil_refused"
-                } else {
-                    "veil_upstream_error"
+                let kind = match f.action {
+                    Some(Action::Limited) => "veil_rate_limited",
+                    Some(_) => "veil_refused",
+                    None => "veil_upstream_error",
                 };
                 let body = serde_json::json!({"type": "error", "error": {"type": kind, "message": format!("veil: {}", f.msg)}});
                 let mut resp = Response::new(
@@ -132,6 +140,12 @@ impl Proxy {
                     HeaderValue::from_static("application/json"),
                 );
                 resp.headers_mut().insert(REQUEST_ID, id);
+                if let Some(wait) = f.retry_after {
+                    // Whole seconds, rounded up, so a client never retries early.
+                    let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+                    resp.headers_mut()
+                        .insert(header::RETRY_AFTER, HeaderValue::from(secs.max(1)));
+                }
                 resp
             }
         }
@@ -152,6 +166,20 @@ impl Proxy {
         rec.route = Some(route.prefix.clone());
         rec.format = format;
         let monitor = self.cfg.mode == Mode::Monitor;
+
+        // Checked before the body is read: a limited key costs nothing more.
+        let mut would_limit = None;
+        if let Verdict::Deny { why, retry_after } = self.limiter.check(&rec.key, Instant::now()) {
+            if !monitor {
+                return Err(Fail {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    msg: why,
+                    action: Some(Action::Limited),
+                    retry_after: Some(retry_after),
+                });
+            }
+            would_limit = Some(why);
+        }
 
         // The whole body is read before anything is sent: a secret split
         // across two network reads is still one secret.
@@ -187,11 +215,7 @@ impl Proxy {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 inspect::inspect(format, &raw, content_type, &self.cfg.detect)
             }))
-            .unwrap_or_else(|_| {
-                Err(inspect::Refusal(
-                    "VEIL failed while checking this request".into(),
-                ))
-            })
+            .unwrap_or_else(|_| Err(inspect::Refusal(FAILED.into())))
         };
         let send = match checked {
             Ok(Inspection {
@@ -204,21 +228,24 @@ impl Proxy {
                 rec.model = model;
                 rec.stream = stream;
                 rec.tools_offered = tools_offered;
-                let found = !findings.is_empty();
-                if found {
+                // Logged-only findings are in the record; only redacted ones
+                // change the action.
+                let redacting = findings.iter().any(|f| f.act == Act::Redact);
+                if redacting {
                     let kinds: Vec<_> = findings
                         .iter()
+                        .filter(|f| f.act == Act::Redact)
                         .map(|f| format!("{} in {:?}", f.kind, f.part))
                         .collect();
                     eprintln!(
-                        "veil: {} {}: found {}",
+                        "veil: {} {}: {}",
                         if monitor { "would redact" } else { "redacted" },
                         rec.path,
                         kinds.join(", ")
                     );
                 }
                 rec.findings = findings;
-                rec.action = match (monitor, found) {
+                rec.action = match (monitor, redacting) {
                     (_, false) => Action::Forwarded,
                     (false, true) => Action::Redacted,
                     (true, true) => Action::WouldRedact,
@@ -233,8 +260,27 @@ impl Proxy {
                 rec.note = Some(msg);
                 raw
             }
+            // A detector bug is VEIL's fault, not the client's.
+            Err(inspect::Refusal(msg)) if msg == FAILED => {
+                return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, msg));
+            }
             Err(inspect::Refusal(msg)) => return Err(refuse(StatusCode::BAD_REQUEST, msg)),
         };
+
+        if let Some(model) = &rec.model
+            && !self.cfg.model_allowed(model)
+        {
+            let msg = format!("model {model} is not on this VEIL's allow list");
+            if !monitor {
+                return Err(refuse(StatusCode::FORBIDDEN, msg));
+            }
+            rec.action = Action::WouldRefuse;
+            rec.note = Some(msg);
+        }
+        if let Some(why) = would_limit {
+            rec.action = Action::WouldLimit;
+            rec.note = Some(why);
+        }
 
         parts.uri = target(route, &path, parts.uri.query())?;
         strip_hop_by_hop(&mut parts.headers);
@@ -249,9 +295,10 @@ impl Proxy {
             .request(Request::from_parts(parts, Full::new(send)))
             .await
             .map_err(|e| Fail {
+                retry_after: None,
                 status: StatusCode::BAD_GATEWAY,
                 msg: format!("the upstream did not answer: {e}"),
-                refused: false,
+                action: None,
             })?;
         rec.upstream_ms = Some(start.elapsed().as_millis() as u64);
         rec.status = Some(resp.status().as_u16());
@@ -267,8 +314,15 @@ impl Proxy {
         strip_hop_by_hop(&mut rparts.headers);
         rparts.headers.append(header::VIA, VIA);
         let audit = self.audit.clone();
+        let limiter = self.limiter.clone();
         let mut rec = rec.clone();
-        let done = move |summary| {
+        let done = move |summary: Summary| {
+            let u = &summary.usage;
+            limiter.spend(
+                &rec.key,
+                u.input + u.output + u.cache_read + u.cache_write,
+                Instant::now(),
+            );
             rec.answer = Some(summary);
             rec.duration_ms = start.elapsed().as_millis() as u64;
             audit.log(rec);
@@ -300,7 +354,8 @@ impl Proxy {
                         return Err(Fail {
                             status: StatusCode::BAD_GATEWAY,
                             msg,
-                            refused: true,
+                            action: Some(Action::Refused),
+                            retry_after: None,
                         });
                     }
                 };

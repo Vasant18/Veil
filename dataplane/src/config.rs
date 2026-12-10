@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::detect::Policy;
 use crate::inspect::Format;
+use crate::limits::Limits;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -51,6 +52,10 @@ struct File {
     audit: Option<String>,
     #[serde(default)]
     detect: Policy,
+    #[serde(default)]
+    limits: Limits,
+    #[serde(default)]
+    allow_models: Vec<String>,
     #[serde(default)]
     routes: Vec<RouteFile>,
 }
@@ -89,6 +94,11 @@ pub struct Config {
     pub audit: String,
     /// What to do with each category of finding, in requests and answers.
     pub detect: Policy,
+    /// Per API key, across all routes.
+    pub limits: Limits,
+    /// Models a request may name: exact, or a prefix ending in *. Empty
+    /// allows any.
+    pub allow_models: Vec<String>,
     pub routes: Vec<Route>,
 }
 
@@ -108,6 +118,8 @@ impl Config {
             mode: f.mode.unwrap_or_default(),
             audit: f.audit.unwrap_or_else(|| "-".into()),
             detect: f.detect,
+            limits: f.limits,
+            allow_models: f.allow_models,
             routes: Vec::new(),
         };
         let routes = if f.routes.is_empty() {
@@ -153,10 +165,28 @@ impl Config {
                 format: r.format,
             });
         }
+        for m in &cfg.allow_models {
+            if m.is_empty() || m.trim_end_matches('*').contains('*') {
+                return Err(format!(
+                    "allow_models: {m:?} must be a name, or a prefix ending in *"
+                ));
+            }
+        }
+        if cfg.limits.requests_per_minute == Some(0) {
+            return Err("limits.requests_per_minute must be at least 1".into());
+        }
         // Longest prefix first, so /openai wins over / for /openai/...
         cfg.routes
             .sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
         Ok(cfg)
+    }
+
+    pub fn model_allowed(&self, model: &str) -> bool {
+        self.allow_models.is_empty()
+            || self.allow_models.iter().any(|m| match m.strip_suffix('*') {
+                Some(prefix) => model.starts_with(prefix),
+                None => model == m,
+            })
     }
 
     /// route finds the route for path and the path to send upstream.
@@ -241,6 +271,33 @@ mod tests {
             ("/", "/openaix/v1/messages")
         );
         assert_eq!(c.route("/openai").unwrap().1, "/");
+    }
+
+    #[test]
+    fn limits_and_allowed_models() {
+        let c = Config::parse(
+            "allow_models = [\"claude-opus-5\", \"claude-sonnet-*\"]\n[limits]\nrequests_per_minute = 30\ntokens_per_day = 1000000",
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                c.limits.requests_per_minute,
+                c.limits.tokens_per_minute,
+                c.limits.tokens_per_day
+            ),
+            (Some(30), None, Some(1_000_000))
+        );
+        assert!(c.model_allowed("claude-opus-5") && c.model_allowed("claude-sonnet-5-20261101"));
+        assert!(!c.model_allowed("claude-opus-5x") && !c.model_allowed("gpt-5"));
+        assert!(Config::parse("").unwrap().model_allowed("anything"));
+        for bad in [
+            "allow_models = [\"\"]",
+            "allow_models = [\"*-opus\"]",
+            "[limits]\nrequests_per_minute = 0",
+            "[limits]\nburst = 5",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

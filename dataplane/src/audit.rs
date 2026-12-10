@@ -35,6 +35,10 @@ pub enum Action {
     Refused,
     /// Monitor mode: forwarded unchanged, though enforce would have refused.
     WouldRefuse,
+    /// Not forwarded: the key is over a limit.
+    Limited,
+    /// Monitor mode: forwarded, though the key is over a limit.
+    WouldLimit,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -48,6 +52,8 @@ pub struct Record {
     pub method: String,
     pub path: String,
     pub mode: Mode,
+    /// The fingerprint of the API key the request carried, or "none".
+    pub key: String,
     pub action: Action,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -181,6 +187,7 @@ mod tests {
             method: "POST".into(),
             path: format!("/v1/{key}/messages"),
             mode: Mode::Enforce,
+            key: "none".into(),
             action: Action::Forwarded,
             model: Some(key.clone()),
             stream: false,

@@ -8,5 +8,6 @@ pub mod config;
 pub mod detect;
 pub mod holdback;
 pub mod inspect;
+pub mod limits;
 pub mod proxy;
 pub mod rewrite;
