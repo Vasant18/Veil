@@ -73,6 +73,21 @@ pub struct Record {
     pub audit_dropped: u64,
 }
 
+impl Record {
+    /// scrub redacts every free-text field before the record is written.
+    /// The path, the model name, an upstream error message or a tool name
+    /// can all carry a secret, put there by a client or echoed by an API.
+    fn scrub(&mut self) {
+        let clean = |s: &mut String| *s = crate::secrets::redact(s).0;
+        clean(&mut self.path);
+        self.model.as_mut().map(clean);
+        self.note.as_mut().map(clean);
+        if let Some(a) = self.answer.as_mut() {
+            a.scrub(clean);
+        }
+    }
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -115,6 +130,7 @@ impl Audit {
     }
 
     pub fn log(&self, mut r: Record) {
+        r.scrub();
         r.audit_dropped = self.dropped.load(Ordering::Relaxed);
         if self.tx.try_send(r).is_err() {
             let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
@@ -148,4 +164,44 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_are_scrubbed_before_they_are_written() {
+        let key = crate::secrets::tests::aws();
+        let mut r = Record {
+            ts_ms: 0,
+            id: "id".into(),
+            route: None,
+            format: None,
+            method: "POST".into(),
+            path: format!("/v1/{key}/messages"),
+            mode: Mode::Enforce,
+            action: Action::Forwarded,
+            model: Some(key.clone()),
+            stream: false,
+            tools_offered: 0,
+            findings: Vec::new(),
+            status: None,
+            answer: Some(Summary {
+                error: Some(format!("unknown model {key}")),
+                tool_calls: vec![key.clone()],
+                ..Default::default()
+            }),
+            upstream_ms: None,
+            duration_ms: 0,
+            note: Some(format!("bad {key}")),
+            audit_dropped: 0,
+        };
+        r.scrub();
+        let line = serde_json::to_string(&r).unwrap();
+        assert!(
+            !line.contains(&key) && line.contains("[REDACTED:aws_access_key]"),
+            "{line}"
+        );
+    }
 }

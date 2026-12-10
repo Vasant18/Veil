@@ -73,9 +73,12 @@ pub struct Inspection {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Refusal(pub String);
 
-/// inspect reads a request body. A JSON body is scanned string by string
-/// after decoding; one that looks like JSON but does not parse is refused,
-/// since its raw text could hide an escaped key. Anything else is plain text.
+/// inspect reads a request body. Any body that parses as JSON is scanned
+/// string by string after decoding. A body that does not parse is refused
+/// when it should have been JSON: on a route for a known API, when its
+/// Content-Type says so, or when it starts like JSON or with a byte-order
+/// mark. Its raw text could hide an escaped key, and a lenient upstream
+/// might still read it. Only what is left is scanned as plain text.
 pub fn inspect(
     format: Option<Format>,
     body: &[u8],
@@ -86,9 +89,12 @@ pub fn inspect(
     }
     let text = std::str::from_utf8(body)
         .map_err(|_| Refusal("the request body is not UTF-8 text".into()))?;
-    let looks_json = content_type.is_some_and(|ct| ct.contains("json"))
-        || text.trim_start().starts_with(['{', '[']);
-    if !looks_json {
+    let parsed = serde_json::from_str::<Value>(text);
+    let ct = content_type.unwrap_or("").to_ascii_lowercase();
+    let start = text.trim_start();
+    let must_be_json =
+        format.is_some() || ct.contains("json") || start.starts_with(['{', '[', '\u{feff}']);
+    if parsed.is_err() && !must_be_json {
         let mut tally = Tally::default();
         let (clean, found) = Scanner::default().next(text);
         tally.add(Part::Other, &found);
@@ -99,13 +105,9 @@ pub fn inspect(
         });
     }
 
-    let mut value: Value = serde_json::from_str(text)
-        .map_err(|e| Refusal(format!("the request body is not valid JSON: {e}")))?;
+    let mut value: Value =
+        parsed.map_err(|e| Refusal(format!("the request body is not valid JSON: {e}")))?;
     let mut insp = Inspection {
-        model: value
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_string),
         stream: value
             .get("stream")
             .and_then(Value::as_bool)
@@ -123,6 +125,11 @@ pub fn inspect(
         path: Vec::new(),
     };
     walk.value(&mut value);
+    // Read after the walk, so a secret put in the model field is redacted.
+    insp.model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     insp.findings = walk.tally.done();
     insp.enforced = Some(value.to_string().into_bytes());
     Ok(insp)
@@ -414,6 +421,31 @@ mod tests {
             i.enforced.unwrap(),
             br#"{"messages":[{"role":"user","content":"hi"}]}"#
         );
+    }
+
+    #[test]
+    fn no_way_round_the_json_scan() {
+        let tail = &aws()[4..];
+        let escaped = format!(r#"{{"content":"\u0041KIA{tail}"}}"#);
+        // JSON is scanned as JSON whatever the Content-Type says.
+        let i = inspect(None, escaped.as_bytes(), Some("text/plain")).unwrap();
+        assert_eq!(found(&i), [("aws_access_key", Part::Other, 1)]);
+        // A byte-order mark, a Content-Type in capitals, or a known API
+        // route: broken JSON is refused, never scanned as raw text.
+        let broken = format!(r#"{{"content":"\u0041KIA{tail}","#);
+        assert!(inspect(None, format!("\u{feff}{escaped}").as_bytes(), None).is_err());
+        assert!(inspect(None, broken.as_bytes(), Some("Application/JSON")).is_err());
+        assert!(
+            inspect(
+                Some(Format::Anthropic),
+                format!("x={tail}").as_bytes(),
+                Some("text/plain")
+            )
+            .is_err()
+        );
+        // A secret in the model field does not reach the audit log.
+        let i = inspect(None, format!(r#"{{"model":"{}"}}"#, aws()).as_bytes(), None).unwrap();
+        assert_eq!(i.model.as_deref(), Some("[REDACTED:aws_access_key]"));
     }
 
     #[test]

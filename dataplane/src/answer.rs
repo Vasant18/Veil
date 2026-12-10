@@ -61,10 +61,17 @@ pub struct Summary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip)]
-    text: String,
+    pub(crate) text: String,
 }
 
 impl Summary {
+    pub(crate) fn scrub(&mut self, clean: impl Fn(&mut String)) {
+        self.model.as_mut().map(&clean);
+        self.stop_reason.as_mut().map(&clean);
+        self.error.as_mut().map(&clean);
+        self.tool_calls.iter_mut().for_each(&clean);
+    }
+
     fn text(&mut self, s: &str) {
         let room = MAX_TEXT.saturating_sub(self.text.len());
         if s.len() > room {
@@ -172,6 +179,12 @@ impl Watcher {
                             data.clear();
                         }
                     } else if let Some(d) = l.strip_prefix("data:") {
+                        // One event can be many data lines: cap the event too.
+                        if data.len() + d.len() + 1 > MAX_LINE {
+                            *broken = true;
+                            self.summary.cut = true;
+                            return;
+                        }
                         if !data.is_empty() {
                             data.push('\n');
                         }
@@ -549,6 +562,13 @@ mod tests {
         w.feed(&vec![b'x'; MAX_LINE + 1]);
         let s = w.end(true, None);
         assert!(s.cut && !s.complete);
+        // Many short data lines in one event are capped as one event.
+        let mut w = Watcher::new(Some(Format::Anthropic), Some("text/event-stream"));
+        let line = format!("data: {}\n", "x".repeat(1000));
+        for _ in 0..(MAX_LINE / 1000 + 10) {
+            w.feed(line.as_bytes());
+        }
+        assert!(w.end(true, None).cut);
         let s = watch(Format::Openai, "text/plain", &["whatever"]);
         assert_eq!((s.bytes, s.complete), (8, true));
     }
