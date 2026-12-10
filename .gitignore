@@ -1,2 +1,4 @@
 /target
 /bin
+/veil.toml
+/veil-audit.jsonl

@@ -1,0 +1,24 @@
+# VEIL Shield data plane: copy to veil.toml and run `veil -c veil.toml`.
+
+listen = "127.0.0.1:8787"   # localhost only: requests carry the agents' API keys
+mode = "monitor"            # start here: forward unchanged, log what enforce would do
+audit = "veil-audit.jsonl"  # "-" for stdout
+
+# OpenAI-compatible servers under a prefix, which is stripped:
+# OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1 → https://api.openai.com/v1/...
+[[routes]]
+prefix = "/openai"
+upstream = "https://api.openai.com"
+format = "openai"
+
+# A local Ollama: http://127.0.0.1:8787/ollama/v1/chat/completions
+[[routes]]
+prefix = "/ollama"
+upstream = "http://localhost:11434"
+format = "openai"
+
+# Everything else to Claude: ANTHROPIC_BASE_URL=http://127.0.0.1:8787
+[[routes]]
+prefix = "/"
+upstream = "https://api.anthropic.com"
+format = "auto"
