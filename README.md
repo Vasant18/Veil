@@ -55,7 +55,9 @@ data plane evaluates exactly the same rule.
 | A secret is split across two network reads | The whole body is read before anything is scanned or sent | `secrets_are_redacted_before_they_leave` |
 | A key hides behind a JSON escape (`\u0041KIA…`), or sits on its own line, right after the two characters `\n` | JSON bodies are scanned string by string after decoding, keys included, never as raw bytes | `json_escapes_and_line_breaks_do_not_hide_a_key` |
 | A private key | The whole PEM block is redacted, up to its END line, or to the end of the string if it has none, not just the BEGIN line | `the_whole_private_key_is_redacted` |
-| A clean request | Forwarded byte for byte; a body is only re-encoded when something was redacted, and then key order is kept | `a_clean_body_is_forwarded_as_it_came` |
+| A key split across strings, as when a file is read in two parts | Once a string opens a key block without closing it, the strings after it are redacted up to the END line | `a_key_split_across_strings_is_redacted_to_its_end` |
+| A duplicate JSON key: VEIL's parser keeps one value, the API's might read the other | The tree VEIL scanned is what goes upstream, re-encoded with key order and exact numbers kept; the original bytes never do | `what_goes_upstream_is_what_was_scanned` |
+| A body that looks like JSON but does not parse | Refused with 400: as raw text it could hide an escaped key, and a lenient upstream might still read it | `json_that_does_not_parse_is_refused`, `what_cannot_be_checked_is_not_sent` |
 | A body that is not text, or is over 10 MiB | Refused (400, 413), never forwarded: what cannot be checked is not sent | `what_cannot_be_checked_is_not_sent` |
 | A streamed model answer | Passed through frame by frame, so the agent sees it as it is written | `the_answer_streams_through` |
 | Hop-by-hop headers, including ones named in `Connection` | Dropped in both directions; `Via: 1.1 veil` added | `secrets_are_redacted_before_they_leave` |
@@ -65,8 +67,9 @@ data plane evaluates exactly the same rule.
 
 **Known gaps in `learn/`, each closed by a milestone below:** it does not
 look at the answer; its patterns are a handful of well-known key formats,
-with no entropy check and no personal data; it has one rule and no policy;
-and it knows nothing about MCP.
+with no entropy check and no personal data, so a key written out in another
+encoding (base64, reversed, split mid-key on purpose) gets through; it has
+one rule and no policy; and it knows nothing about MCP.
 
 ## Quick start
 

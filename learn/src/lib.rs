@@ -78,44 +78,84 @@ pub fn redact(text: &str) -> (String, Vec<&'static str>) {
     (out, found)
 }
 
-/// Redacts a request body. A JSON body is scanned string by string after
-/// decoding and written back out only if something changed, so a clean
-/// request goes upstream byte for byte as it came. Anything else is
-/// scanned as plain text.
-pub fn redact_body(body: &str) -> (String, Vec<&'static str>) {
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return redact(body);
-    };
-    let mut found = Vec::new();
-    redact_value(&mut value, &mut found);
-    if found.is_empty() {
-        return (body.to_string(), found);
+static PEM_BEGIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----").unwrap());
+static PEM_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----END [A-Z ]*PRIVATE KEY-----").unwrap());
+
+/// Redacts a request body.
+///
+/// A JSON body is decoded, scanned string by string, and the scanned tree
+/// is what goes upstream, re-encoded, never the original bytes: bytes the
+/// scanner did not read (a duplicate key the parser dropped, say) must not
+/// reach a parser that reads them. A body that looks like JSON but does not
+/// parse is refused. Anything else is scanned as plain text.
+pub fn redact_body(
+    body: &str,
+    content_type: Option<&str>,
+) -> Result<(String, Vec<&'static str>), String> {
+    let looks_json = content_type.is_some_and(|ct| ct.contains("json"))
+        || body.trim_start().starts_with(['{', '[']);
+    if !looks_json {
+        return Ok(redact(body));
     }
-    (value.to_string(), found)
+    let mut value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("the request body is not valid JSON: {e}"))?;
+    let mut scan = Scan::default();
+    scan.value(&mut value);
+    Ok((value.to_string(), scan.found))
 }
 
-fn redact_value(value: &mut serde_json::Value, found: &mut Vec<&'static str>) {
-    use serde_json::Value;
-    match value {
-        Value::String(s) => {
-            let (clean, f) = redact(s);
-            if !f.is_empty() {
-                *s = clean;
-                found.extend(f);
+/// Scan walks a JSON tree in document order, the order a model reads it.
+#[derive(Default)]
+struct Scan {
+    found: Vec<&'static str>,
+    // A private key's BEGIN line was seen without its END: the strings
+    // that follow are the rest of the key, as when a file is read in parts.
+    in_key: bool,
+}
+
+impl Scan {
+    fn value(&mut self, value: &mut serde_json::Value) {
+        use serde_json::Value;
+        match value {
+            Value::String(s) => self.string(s),
+            Value::Array(items) => items.iter_mut().for_each(|v| self.value(v)),
+            Value::Object(map) => {
+                // Keys can carry secrets too, so the object is rebuilt.
+                for (key, mut v) in std::mem::take(map) {
+                    let (key, f) = redact(&key);
+                    self.found.extend(f);
+                    self.value(&mut v);
+                    map.insert(key, v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn string(&mut self, s: &mut String) {
+        let mut text = std::mem::take(s);
+        if self.in_key {
+            self.found.push("private_key");
+            match PEM_END.find(&text) {
+                Some(m) => {
+                    text = format!("[REDACTED:private_key]{}", &text[m.end()..]);
+                    self.in_key = false;
+                }
+                None => {
+                    *s = "[REDACTED:private_key]".to_string();
+                    return;
+                }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(|v| redact_value(v, found)),
-        Value::Object(map) => {
-            // Keys can carry secrets too, so the object is rebuilt.
-            let entries = std::mem::take(map);
-            for (key, mut v) in entries {
-                let (key, f) = redact(&key);
-                found.extend(f);
-                redact_value(&mut v, found);
-                map.insert(key, v);
-            }
+        // Does this string open a key block it does not close?
+        if let Some(begin) = PEM_BEGIN.find_iter(&text).last() {
+            self.in_key = !PEM_END.is_match(&text[begin.end()..]);
         }
-        _ => {}
+        let (clean, f) = redact(&text);
+        self.found.extend(f);
+        *s = clean;
     }
 }
 
@@ -186,7 +226,12 @@ impl Proxy {
                 "the request body is not UTF-8 text".to_string(),
             )
         })?;
-        let (clean, found) = redact_body(text);
+        let content_type = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        let (clean, found) =
+            redact_body(text, content_type).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         if !found.is_empty() {
             eprintln!(
                 "veil: redacted {} secret(s) from {} {}: {}",
@@ -337,7 +382,7 @@ mod tests {
         let escaped = format!(r#"{{"content":"\u0041KIA{}"}}"#, &aws()[4..]);
         let own_line = format!(r#"{{"content":"config:\n{}\n"}}"#, aws());
         for body in [escaped, own_line] {
-            let (out, found) = redact_body(&body);
+            let (out, found) = redact_body(&body, None).unwrap();
             assert_eq!(found, ["aws_access_key"], "{body}");
             assert!(!out.contains(&aws()[4..]), "{out}");
         }
@@ -350,7 +395,7 @@ mod tests {
         let body = format!(
             r#"{{"a":"before {pem} after","b":"-----BEGIN PRIVATE KEY-----\nMIIEtruncated"}}"#
         );
-        let (out, found) = redact_body(&body);
+        let (out, found) = redact_body(&body, None).unwrap();
         assert_eq!(
             out,
             r#"{"a":"before [REDACTED:private_key] after","b":"[REDACTED:private_key]"}"#
@@ -358,25 +403,70 @@ mod tests {
         assert_eq!(found, ["private_key", "private_key"]);
         // Not JSON: scanned as text, and a block with no END line is cut to
         // the end of the body, so too much is redacted, never too little.
-        let (out, _) = redact_body("key:\n-----BEGIN PRIVATE KEY-----\nMIIE\nrest of the mail");
+        let (out, _) = redact_body(
+            "key:\n-----BEGIN PRIVATE KEY-----\nMIIE\nrest of the mail",
+            None,
+        )
+        .unwrap();
         assert_eq!(out, "key:\n[REDACTED:private_key]");
     }
 
     #[test]
-    fn a_clean_body_is_forwarded_as_it_came() {
-        let body = "{ \"z\": 1,\n  \"a\": \"caf\\u00e9\" }";
-        assert_eq!(redact_body(body), (body.to_string(), vec![]));
-        // When something is redacted, key order survives the rewrite.
-        let body = format!(r#"{{"z":"{}","a":1}}"#, aws());
+    fn a_key_split_across_strings_is_redacted_to_its_end() {
+        // A file read in two parts: BEGIN in one tool result, the rest and
+        // END in the next, then ordinary text.
+        let body = r#"{"messages":[
+            {"content":"part 1: -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq"},
+            {"content":"hkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIB"},
+            {"content":"AQC7\n-----END PRIVATE KEY-----\nthat was the key"},
+            {"content":"an unrelated message"}]}"#;
+        let (out, found) = redact_body(body, None).unwrap();
         assert_eq!(
-            redact_body(&body).0,
-            r#"{"z":"[REDACTED:aws_access_key]","a":1}"#
+            out,
+            r#"{"messages":[{"content":"part 1: [REDACTED:private_key]"},{"content":"[REDACTED:private_key]"},{"content":"[REDACTED:private_key]\nthat was the key"},{"content":"an unrelated message"}]}"#
+        );
+        assert_eq!(found, ["private_key", "private_key", "private_key"]);
+    }
+
+    #[test]
+    fn what_goes_upstream_is_what_was_scanned() {
+        // A duplicate key: the parser keeps one, an upstream parser might
+        // read the other. Only the scanned tree is sent.
+        let body = format!(r#"{{"content":"{}","content":"hello"}}"#, aws());
+        let (out, _) = redact_body(&body, None).unwrap();
+        assert_eq!(out, r#"{"content":"hello"}"#);
+        // Re-encoding keeps key order and exact numbers.
+        let body = format!(
+            r#"{{"z":"{}","n":12345678901234567890123,"f":1.10}}"#,
+            aws()
+        );
+        assert_eq!(
+            redact_body(&body, None).unwrap().0,
+            r#"{"z":"[REDACTED:aws_access_key]","n":12345678901234567890123,"f":1.10}"#
         );
         // A secret used as a key is found too.
         assert_eq!(
-            redact_body(&format!(r#"{{"{}":1}}"#, aws())).0,
+            redact_body(&format!(r#"{{"{}":1}}"#, aws()), None)
+                .unwrap()
+                .0,
             r#"{"[REDACTED:aws_access_key]":1}"#
         );
+    }
+
+    #[test]
+    fn json_that_does_not_parse_is_refused() {
+        // Scanned as raw text it would hide an escaped key, and a lenient
+        // upstream might still read it.
+        let tail = &aws()[4..];
+        for (body, ct) in [
+            (format!(r#"{{"content":"\u0041KIA{tail}",}}"#), None),
+            (format!(r#"["\u0041KIA{tail}""#), None),
+            ("content=hi\u{0}".to_string(), Some("application/json")),
+        ] {
+            assert!(redact_body(&body, ct).is_err(), "{body}");
+        }
+        // Plain text is not JSON and is scanned as text.
+        assert_eq!(redact_body("hello", Some("text/plain")).unwrap().0, "hello");
     }
 
     #[test]

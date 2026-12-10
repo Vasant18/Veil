@@ -13,7 +13,7 @@ hyper = { version = "1.13.1", features = ["server", "client", "http1"] }
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["ring", "webpki-roots", "http1", "tls12", "logging"] }
 hyper-util = { version = "0.1.22", features = ["tokio", "server", "client-legacy", "http1"] }
 regex = "1.13.2"
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision", "preserve_order"] }
 tokio = { version = "1.54.1", features = ["full"] }
 
 [dev-dependencies]

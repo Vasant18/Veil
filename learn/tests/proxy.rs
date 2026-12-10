@@ -168,6 +168,15 @@ async fn what_cannot_be_checked_is_not_sent() {
         .unwrap();
     assert_eq!(resp.status(), 400);
     let resp = client()
+        .request(post(&veil, r#"{"content":"\u0041KIA", }"#))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        400,
+        "JSON that does not parse must not be forwarded"
+    );
+    let resp = client()
         .request(post(&veil, vec![b'a'; veil_learn::MAX_BODY + 1]))
         .await
         .unwrap();
