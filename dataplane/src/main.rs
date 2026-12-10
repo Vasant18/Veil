@@ -5,6 +5,10 @@
 //! veil -c veil.toml          # routes, mode and audit file from a config
 //! veil -c veil.toml --check  # check the config and exit
 //! veil --monitor             # change nothing, log what enforce would do
+//!
+//! veil mcp wrap --name fs -- npx @modelcontextprotocol/server-filesystem .
+//! veil mcp pins              # what is pinned, and what waits for approval
+//! veil mcp approve --name fs --tool read_file
 //! ```
 
 use std::path::PathBuf;
@@ -12,9 +16,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
+use clap::Subcommand;
 use tokio::net::TcpListener;
 use veil::audit::Audit;
 use veil::config::{Config, Mode};
+use veil::mcp::Guard;
+use veil::pins::Pins;
 use veil::proxy::{self, Proxy};
 
 #[derive(Parser)]
@@ -24,14 +31,53 @@ use veil::proxy::{self, Proxy};
 )]
 struct Args {
     /// Config file (TOML). Without one, everything goes to the Anthropic API.
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     config: Option<PathBuf>,
     /// Check the config, print what it does, and exit.
     #[arg(long)]
     check: bool,
     /// Forward everything unchanged and log what enforce mode would do.
-    #[arg(long)]
+    #[arg(long, global = true)]
     monitor: bool,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// The MCP firewall.
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// Run a stdio MCP server behind VEIL. Give the agent this command in
+    /// place of the server's.
+    Wrap {
+        /// The server's name in pins, rules and the log.
+        #[arg(long)]
+        name: String,
+        /// The server's command, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Show pinned tools, and the ones waiting for approval.
+    Pins {
+        /// Only this server.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Approve a tool's new description, or a tool not seen before.
+    Approve {
+        #[arg(long)]
+        name: String,
+        /// The tool. Without it, every tool of the server waiting for approval.
+        #[arg(long)]
+        tool: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -50,6 +96,9 @@ async fn main() -> ExitCode {
     };
     if args.monitor {
         cfg.mode = Mode::Monitor;
+    }
+    if let Some(Cmd::Mcp { cmd }) = args.cmd {
+        return mcp(cmd, cfg).await;
     }
     for w in cfg.warnings() {
         eprintln!("veil: warning: {w}");
@@ -94,6 +143,88 @@ async fn main() -> ExitCode {
     }
     eprintln!("veil: stopped");
     ExitCode::SUCCESS
+}
+
+async fn mcp(cmd: McpCmd, cfg: Config) -> ExitCode {
+    let pins = Pins::new(cfg.mcp.pins.clone());
+    match cmd {
+        McpCmd::Wrap { name, command } => {
+            // stdout is the MCP channel: the audit log goes to stderr.
+            let dest = if cfg.audit == "-" {
+                "stderr"
+            } else {
+                cfg.audit.as_str()
+            };
+            let (audit, writer) = match Audit::start(dest) {
+                Ok(a) => a,
+                Err(e) => return fail(format!("audit log {dest}: {e}")),
+            };
+            let guard = Guard::new(&name, "stdio", cfg.mcp, cfg.detect, cfg.mode, audit);
+            let status =
+                veil::mcp_wrap::wrap(guard, tokio::io::stdin(), tokio::io::stdout(), &command)
+                    .await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+            // stdin's reader is a blocking thread the runtime would wait on.
+            std::process::exit(match status {
+                Ok(s) => s.code().unwrap_or(1),
+                Err(e) => {
+                    eprintln!("veil mcp: {e}");
+                    1
+                }
+            })
+        }
+        McpCmd::Pins { name } => {
+            let file = match pins.load() {
+                Ok(f) => f,
+                Err(e) => return fail(format!("pins: {e}")),
+            };
+            println!("pins: {}", pins.path().display());
+            for (server, tools) in &file.servers {
+                if name.as_ref().is_some_and(|n| n != server) {
+                    continue;
+                }
+                println!("{server}");
+                for (tool, pin) in tools {
+                    let state = match (&pin.pending, pin.hash.is_empty()) {
+                        (Some(_), true) => "new, waiting for approval",
+                        (Some(_), false) => "CHANGED, waiting for approval",
+                        _ => "pinned",
+                    };
+                    println!("  {tool:<32} {state}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        McpCmd::Approve { name, tool } => {
+            let tools: Vec<String> = match tool {
+                Some(t) => vec![t],
+                None => match pins.load() {
+                    Ok(f) => f
+                        .servers
+                        .get(&name)
+                        .map(|t| {
+                            t.iter()
+                                .filter(|(_, p)| p.pending.is_some())
+                                .map(|(k, _)| k.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    Err(e) => return fail(format!("pins: {e}")),
+                },
+            };
+            if tools.is_empty() {
+                return fail(format!("nothing of {name} waits for approval"));
+            }
+            for t in tools {
+                match pins.approve(&name, &t) {
+                    Ok(true) => println!("approved {name} {t}"),
+                    Ok(false) => return fail(format!("{name} {t} does not wait for approval")),
+                    Err(e) => return fail(format!("pins: {e}")),
+                }
+            }
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 async fn shutdown() {
