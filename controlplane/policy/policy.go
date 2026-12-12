@@ -23,6 +23,7 @@ import (
 // Policy is a parsed, checked policy.
 type Policy struct {
 	Mode        string      `toml:"mode,omitempty"`
+	Fail        string      `toml:"fail,omitempty"`
 	AllowModels []string    `toml:"allow_models,omitempty"`
 	Detect      *Detect     `toml:"detect,omitempty"`
 	Limits      *Limits     `toml:"limits,omitempty"`
@@ -148,6 +149,7 @@ func (p *Policy) check() []error {
 		}
 	}
 	add(oneOf("mode", p.Mode, "enforce", "monitor"))
+	add(oneOf("fail", p.Fail, "closed", "open"))
 	for _, m := range p.AllowModels {
 		if strings.TrimSpace(m) == "" {
 			add(errors.New("allow_models has an empty entry"))

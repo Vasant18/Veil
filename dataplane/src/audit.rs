@@ -39,6 +39,9 @@ pub enum Action {
     Limited,
     /// Monitor mode: forwarded, though the key is over a limit.
     WouldLimit,
+    /// Forwarded without being checked: VEIL could not check it, and fail
+    /// is set to open.
+    Unchecked,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -119,6 +122,8 @@ pub enum McpAction {
     Dropped,
     /// VEIL could not do its check (the pins file failed, say).
     Failed,
+    /// VEIL could not do its check, and let it through: fail is open.
+    Unchecked,
 }
 
 /// McpRecord is one line of the audit log for an MCP message.

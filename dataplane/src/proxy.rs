@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 use crate::answer::{Summary, Watched, Watcher};
 use crate::audit::{Action, Audit, Record, now_ms};
 use crate::classify::Classifier;
-use crate::config::{Config, Mode, Route, RouteFormat};
+use crate::config::{Config, Fail as FailMode, Mode, Route, RouteFormat};
 use crate::detect::Act;
 use crate::inspect::{self, Inspection};
 use crate::limits::{self, Limiter, Verdict};
@@ -91,7 +91,8 @@ impl Live {
                     cfg.mode,
                     audit.clone(),
                 )
-                .with_classifier(classifier.clone());
+                .with_classifier(classifier.clone())
+                .fail_open(cfg.fail == FailMode::Open);
                 (r.prefix.clone(), Arc::new(g))
             })
             .collect();
@@ -293,6 +294,7 @@ impl Proxy {
             })?
             .to_bytes();
 
+        let fail_open = live.cfg.fail == FailMode::Open;
         let encoded = parts
             .headers
             .get(header::CONTENT_ENCODING)
@@ -311,8 +313,16 @@ impl Proxy {
             // can take a while, so this is off the async threads.
             let (body, ct) = (raw.clone(), content_type.map(str::to_string));
             let (policy, classifier) = (live.cfg.detect, live.classifier.clone());
+            let open = fail_open;
             tokio::task::spawn_blocking(move || {
-                inspect::inspect_with(format, &body, ct.as_deref(), &policy, classifier.as_ref())
+                inspect::inspect_with(
+                    format,
+                    &body,
+                    ct.as_deref(),
+                    &policy,
+                    classifier.as_ref(),
+                    open,
+                )
             })
             .await
             .unwrap_or_else(|_| Err(inspect::Refusal(FAILED.into())))
@@ -361,6 +371,13 @@ impl Proxy {
             }
             Err(inspect::Refusal(msg)) if monitor => {
                 rec.action = Action::WouldRefuse;
+                rec.note = Some(msg);
+                raw
+            }
+            // VEIL could not check it, and is set to let that through.
+            Err(inspect::Refusal(msg)) if fail_open => {
+                eprintln!("veil: unchecked {}: {msg}", rec.path);
+                rec.action = Action::Unchecked;
                 rec.note = Some(msg);
                 raw
             }
@@ -458,7 +475,10 @@ impl Proxy {
             .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
         // VEIL asked for a plain answer. One that comes compressed anyway
         // cannot be checked, so in enforce mode it is not passed on.
-        if encoded && redacts && !monitor {
+        if encoded && redacts && !monitor && fail_open {
+            rec.action = Action::Unchecked;
+            rec.note = Some("the answer came compressed, and went on unchecked".into());
+        } else if encoded && redacts && !monitor {
             // The upstream did the work, so its estimate is spent.
             if let Some(r) = reservation {
                 r.settle(
@@ -507,13 +527,16 @@ impl Proxy {
             // Enforce mode, a known API: the answer is rewritten so a secret
             // the model writes never reaches the agent.
             Some(format)
-                if !monitor && redacts && content_type.starts_with("text/event-stream") =>
+                if !monitor
+                    && !encoded
+                    && redacts
+                    && content_type.starts_with("text/event-stream") =>
             {
                 rparts.headers.remove(header::CONTENT_LENGTH);
                 let body = Rewritten::new(rbody, format, policy, watcher, done);
                 Ok(Response::from_parts(rparts, body.boxed()))
             }
-            Some(format) if !monitor && redacts && content_type.contains("json") => {
+            Some(format) if !monitor && !encoded && redacts && content_type.contains("json") => {
                 let mut watcher = watcher;
                 let raw = match Limited::new(rbody, MAX_REPLY).collect().await {
                     Ok(b) => b.to_bytes(),

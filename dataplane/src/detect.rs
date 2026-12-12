@@ -428,6 +428,9 @@ pub struct Scanner {
     /// Strings too short to score alone, by part, scored together at the end:
     /// an instruction split into many short pieces is still one instruction.
     short: Vec<(Part, String)>,
+    /// A classifier that fails, or reads only part of a string, lets it
+    /// through rather than flagging it.
+    fail_open: bool,
 }
 
 impl Scanner {
@@ -441,7 +444,13 @@ impl Scanner {
             in_key: false,
             classifier,
             short: Vec::new(),
+            fail_open: false,
         }
+    }
+
+    pub fn fail_open(mut self, open: bool) -> Self {
+        self.fail_open = open;
+        self
     }
 
     /// joined scores the short strings of each part together, and returns
@@ -463,7 +472,7 @@ impl Scanner {
                     .filter(|(p, _)| *p == part)
                     .map(|(_, t)| t.as_str())
                     .collect();
-                kind_of(c.check(&text.join("\n"))).map(|k| (part, k))
+                kind_of(c.check(&text.join("\n")), self.fail_open).map(|k| (part, k))
             })
             .collect()
     }
@@ -492,7 +501,7 @@ impl Scanner {
             }
             return (clean, hits);
         }
-        let Some(kind) = kind_of(c.check(text)) else {
+        let Some(kind) = kind_of(c.check(text), self.fail_open) else {
             return (clean, hits);
         };
         // Not merged with the rules' hits: a span over the whole string
@@ -565,9 +574,10 @@ pub const STRUCTURAL: &[&str] = &[
     "model",
 ];
 
-fn kind_of(v: Verdict) -> Option<&'static str> {
+fn kind_of(v: Verdict, fail_open: bool) -> Option<&'static str> {
     match v {
         Verdict::Clean => None,
+        Verdict::Failed(_) | Verdict::Unread if fail_open => None,
         Verdict::Flagged { .. } => Some(PROMPT_INJECTION),
         Verdict::Failed(_) => Some(CLASSIFIER_FAILED),
         Verdict::Unread => Some(CLASSIFIER_PARTIAL),

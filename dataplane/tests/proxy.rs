@@ -1134,3 +1134,63 @@ async fn a_policy_takes_effect_without_a_restart() {
     );
     assert_eq!(api.seen.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn fail_open_lets_through_what_veil_cannot_check_and_says_so() {
+    let api = fake_api(vec![
+        Reply::Json(ANSWER.into()),
+        Reply::Json(ANSWER.into()),
+        Reply::Gzip(vec![0x1f, 0x8b, 8, 0, 0, 0]),
+    ])
+    .await;
+    let v = veil(&format!(
+        "fail = \"open\"\n{}",
+        route("/", &api.url, "anthropic")
+    ))
+    .await;
+    let url = format!("{}/v1/messages", v.url);
+    // A compressed body VEIL cannot read, and JSON that does not parse.
+    let mut gz = post(&url, vec![0x1f, 0x8b, 8, 0]);
+    gz.headers_mut()
+        .insert("content-encoding", "gzip".parse().unwrap());
+    assert_eq!(client().request(gz).await.unwrap().status(), 200);
+    assert_eq!(
+        client()
+            .request(post(&url, "{not json"))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    // An answer that comes compressed anyway.
+    let ok =
+        r#"{"model":"claude-opus-5","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#;
+    let r = client().request(post(&url, ok)).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-encoding"], "gzip");
+    let log = v.records(3).await;
+    assert!(log.iter().all(|r| r["action"] == "unchecked"), "{log:?}");
+    assert_eq!(api.seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn fail_open_does_not_overrule_what_veil_did_check() {
+    let api = fake_api(vec![]).await;
+    let v = veil(&format!(
+        "fail = \"open\"\nallow_models = [\"claude-opus-5\"]\n{}",
+        route("/", &api.url, "anthropic")
+    ))
+    .await;
+    let url = format!("{}/v1/messages", v.url);
+    let other = r#"{"model":"gpt-5","max_tokens":5,"messages":[]}"#;
+    assert_eq!(
+        client().request(post(&url, other)).await.unwrap().status(),
+        403
+    );
+    // A body it cannot read names no model it can check: the allowlist holds.
+    let mut gz = post(&url, vec![0x1f, 0x8b, 8, 0]);
+    gz.headers_mut()
+        .insert("content-encoding", "gzip".parse().unwrap());
+    assert_eq!(client().request(gz).await.unwrap().status(), 403);
+    assert!(api.seen.lock().unwrap().is_empty());
+}

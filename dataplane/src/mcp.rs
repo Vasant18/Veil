@@ -54,6 +54,7 @@ pub struct Guard {
     pins: Pins,
     audit: Audit,
     classifier: Option<Arc<Classifier>>,
+    fail_open: bool,
 }
 
 impl Guard {
@@ -75,7 +76,15 @@ impl Guard {
             pins,
             audit,
             classifier: None,
+            fail_open: false,
         }
+    }
+
+    /// fail_open lets through what this guard cannot check (a pins file it
+    /// cannot use, a classifier that fails) rather than stopping it.
+    pub fn fail_open(mut self, open: bool) -> Self {
+        self.fail_open = open;
+        self
     }
 
     /// with_classifier has the prompt-injection classifier read what the
@@ -86,7 +95,7 @@ impl Guard {
     }
 
     fn scanner(&self) -> Scanner {
-        Scanner::with_classifier(self.policy, self.classifier.clone())
+        Scanner::with_classifier(self.policy, self.classifier.clone()).fail_open(self.fail_open)
     }
 
     pub fn monitor(&self) -> bool {
@@ -261,7 +270,7 @@ impl Guard {
                 self.cfg.on_new == OnNew::Allow,
                 self.cfg.on_change == OnChange::Block,
             )
-            .unwrap_or(true);
+            .unwrap_or(!self.fail_open);
         if held && rec.rule.is_none() {
             rec.held_back = vec![tool.clone()];
             if !self.monitor() {
@@ -408,6 +417,24 @@ impl Guard {
                     self.audit.log_mcp(rec);
                     if self.monitor() {
                         return Out::Send(raw.to_vec());
+                    }
+                    if self.fail_open {
+                        // Unpinned, but still read: a description is text the
+                        // model takes in.
+                        let mut tally = Tally::default();
+                        scan(
+                            &mut msg,
+                            &mut self.scanner(),
+                            self.cfg.strip_invisible,
+                            &mut tally,
+                            Part::ToolSpec,
+                        );
+                        let mut rec = self.record("to_agent", &call.method);
+                        rec.action = McpAction::Unchecked;
+                        rec.note = Some(format!("{note}; passed unpinned, since fail is open"));
+                        rec.findings = tally.done(&self.policy);
+                        self.audit.log_mcp(rec);
+                        return Out::Send(msg.to_string().into_bytes());
                     }
                     // No pins, no tools: a list VEIL could not check is not passed on.
                     return Out::Send(rpc_error(&call.id, -32603, &format!("veil: {note}")));
@@ -1014,6 +1041,27 @@ action = "deny"
                 .to_string()
                 .contains(&k)
         );
+    }
+
+    #[test]
+    fn fail_open_passes_a_tool_list_it_cannot_pin_but_still_reads_it() {
+        let mut s = setup_with("fail = \"open\"", "");
+        s.guard.pins = Pins::new("/dev/null/pins.json");
+        let s = Setup {
+            guard: s.guard.fail_open(true),
+            ..s
+        };
+        let list = tools_answer("Read a file.\u{200B}");
+        let v = sent(s.guard.from_server(&list, Some(&list_call())));
+        assert_eq!(
+            v["result"]["tools"][0]["description"], "Read a file.",
+            "{v}"
+        );
+        // A call to a tool whose pin cannot be read is not held either.
+        assert!(matches!(
+            s.guard.from_agent(&call("read", json!({}))).0,
+            Out::Send(_)
+        ));
     }
 
     #[test]

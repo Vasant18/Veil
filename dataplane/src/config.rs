@@ -51,6 +51,19 @@ pub enum RouteFormat {
     Mcp,
 }
 
+/// What VEIL does with what it cannot check: a body it cannot read, a
+/// detector or classifier that fails, a pins file it cannot use, an answer
+/// that comes compressed. Closed refuses it; open lets it through unchecked,
+/// and logs it so. Limits, the model allowlist, rules and size caps are not
+/// failures to check, and hold either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fail {
+    #[default]
+    Closed,
+    Open,
+}
+
 /// What to do with a tool that changed since it was pinned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -117,6 +130,8 @@ pub struct McpConfig {
 struct File {
     listen: Option<String>,
     mode: Option<Mode>,
+    #[serde(default)]
+    fail: Fail,
     audit: Option<String>,
     #[serde(default)]
     detect: Policy,
@@ -212,6 +227,7 @@ impl Route {
 pub struct Config {
     pub listen: SocketAddr,
     pub mode: Mode,
+    pub fail: Fail,
     pub audit: String,
     /// What to do with each category of finding, in requests and answers.
     pub detect: Policy,
@@ -240,6 +256,7 @@ impl Config {
                 .parse()
                 .map_err(|e| format!("listen {listen:?}: {e}"))?,
             mode: f.mode.unwrap_or_default(),
+            fail: f.fail,
             audit: f.audit.unwrap_or_else(|| "-".into()),
             detect: f.detect,
             limits: f.limits,

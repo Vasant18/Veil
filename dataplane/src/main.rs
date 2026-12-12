@@ -292,7 +292,8 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
             let guard = |cfg: Config, classifier: Option<Arc<Classifier>>, audit: Audit| {
                 Arc::new(
                     Guard::new(&name, "stdio", cfg.mcp, cfg.detect, cfg.mode, audit)
-                        .with_classifier(classifier),
+                        .with_classifier(classifier)
+                        .fail_open(cfg.fail == veil::config::Fail::Open),
                 )
             };
             let current: veil::mcp_wrap::Current = Arc::new(std::sync::RwLock::new(guard(
@@ -314,7 +315,8 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
                         .map(|c| c.with_settings(cfg.classifier.clone()));
                     let g =
                         Guard::new(&name, "stdio", cfg.mcp, cfg.detect, cfg.mode, audit.clone())
-                            .with_classifier(c);
+                            .with_classifier(c)
+                            .fail_open(cfg.fail == veil::config::Fail::Open);
                     *cur.write().unwrap() = Arc::new(g);
                 };
                 follower = Some(tokio::spawn(control::follow(
