@@ -1,0 +1,89 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+)
+
+func open(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "cp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func TestVersionsActivateAndRollBack(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	if _, err := s.Active(ctx); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("active before any: %v", err)
+	}
+	v1, _ := s.AddPolicy(ctx, "mode = 'monitor'\n", "h1", "first")
+	v2, _ := s.AddPolicy(ctx, "mode = 'enforce'\n", "h2", "second")
+	// The same as the newest: not stored twice.
+	if again, _ := s.AddPolicy(ctx, "mode = 'enforce'\n", "h2", "again"); again != v2 {
+		t.Fatalf("stored twice: %d", again)
+	}
+	if err := s.Activate(ctx, v2); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := s.Active(ctx); a.Version != v2 || !a.Active {
+		t.Fatalf("active: %+v", a)
+	}
+	if err := s.Activate(ctx, v1); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := s.Policies(ctx, 10)
+	if len(list) != 2 || list[0].Version != v2 || list[0].Active || !list[1].Active {
+		t.Fatalf("list after rollback: %+v", list)
+	}
+	if err := s.Activate(ctx, 99); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("activate a version that does not exist: %v", err)
+	}
+}
+
+func TestAuditIsStoredQueriedAndPruned(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	old := time.Now().Add(-48 * time.Hour).UnixMilli()
+	stored, skipped, err := s.AddAudit(ctx, "laptop", [][]byte{
+		[]byte(`{"ts_ms":1,"action":"forwarded"}`),
+		[]byte(`{"kind":"mcp","action":"blocked","tool":"delete_repo","ts_ms":` + strconv.FormatInt(time.Now().UnixMilli(), 10) + `}`),
+		[]byte(`{"action":"redacted","ts_ms":` + strconv.FormatInt(old, 10) + `}`),
+		[]byte(`not json`),
+		[]byte(`{"no":"action"}`),
+	})
+	if err != nil || stored != 3 || skipped != 2 {
+		t.Fatalf("stored %d skipped %d: %v", stored, skipped, err)
+	}
+	got, _ := s.Audit(ctx, Query{Kind: "mcp"})
+	if len(got) != 1 || string(got[0]) == "" {
+		t.Fatalf("mcp lines: %s", got)
+	}
+	got, _ = s.Audit(ctx, Query{Plane: "laptop", SinceMs: old - 1})
+	if len(got) != 2 {
+		t.Fatalf("since: %d lines", len(got))
+	}
+	if n, _ := s.Prune(ctx, 24*time.Hour); n != 2 {
+		t.Fatalf("pruned %d", n)
+	}
+}
+
+func TestPlanesReport(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	s.Seen(ctx, "a")
+	s.Report(ctx, Plane{Name: "b", Version: 3, OK: false, Error: "bad rule"})
+	s.Report(ctx, Plane{Name: "a", Version: 3, OK: true})
+	planes, _ := s.Planes(ctx)
+	if len(planes) != 2 || !planes[0].OK || planes[1].Error != "bad rule" {
+		t.Fatalf("%+v", planes)
+	}
+}

@@ -1,0 +1,163 @@
+package server
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Vasant18/veil/controlplane/store"
+)
+
+const (
+	adminToken = "admin-token-0123456789"
+	planeToken = "plane-token-0123456789"
+)
+
+func start(t *testing.T) *httptest.Server {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "cp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(st, adminToken, planeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() { ts.Close(); st.Close() })
+	return ts
+}
+
+func call(t *testing.T, ts *httptest.Server, token, method, path, body string) (int, string) {
+	t.Helper()
+	req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+const good = `
+mode = "enforce"
+[[mcp.rules]]
+name = "no deletes"
+when = 'tool.startsWith("delete")'
+action = "deny"
+`
+
+func TestTokensKeepTheTwoCallersApart(t *testing.T) {
+	ts := start(t)
+	if code, _ := call(t, ts, "", "GET", "/v1/policies", ""); code != 401 {
+		t.Errorf("no token: %d", code)
+	}
+	if code, _ := call(t, ts, planeToken, "POST", "/v1/policies?activate=1", good); code != 401 {
+		t.Errorf("a data plane changed policy: %d", code)
+	}
+	if code, _ := call(t, ts, adminToken+"x", "GET", "/v1/policies", ""); code != 401 {
+		t.Errorf("wrong token: %d", code)
+	}
+	if _, err := New(nil, adminToken, adminToken); err == nil {
+		t.Error("the same token for both callers was accepted")
+	}
+	if _, err := New(nil, "short", planeToken); err == nil {
+		t.Error("a short token was accepted")
+	}
+}
+
+func TestPoliciesAreCheckedStoredActivatedAndRolledBack(t *testing.T) {
+	ts := start(t)
+	code, body := call(t, ts, adminToken, "POST", "/v1/policies", "listen = '0.0.0.0:1'\nmode = 'loud'\n")
+	if code != 400 || !strings.Contains(body, "listen is where a data plane listens") || !strings.Contains(body, `mode = \"loud\"`) {
+		t.Fatalf("bad policy: %d %s", code, body)
+	}
+	code, body = call(t, ts, adminToken, "POST", "/v1/policies?activate=1&note=first", good)
+	if code != 201 || !strings.Contains(body, `"version":1`) {
+		t.Fatalf("add: %d %s", code, body)
+	}
+	call(t, ts, adminToken, "POST", "/v1/policies?activate=1", "mode = 'monitor'\n")
+	code, body = call(t, ts, adminToken, "GET", "/v1/policies/active", "")
+	if code != 200 || !strings.Contains(body, `"version":2`) {
+		t.Fatalf("active: %d %s", code, body)
+	}
+	if code, _ := call(t, ts, adminToken, "POST", "/v1/policies/1/activate", ""); code != 200 {
+		t.Fatalf("rollback: %d", code)
+	}
+	_, body = call(t, ts, adminToken, "GET", "/v1/policies/active", "")
+	if !strings.Contains(body, `"version":1`) || !strings.Contains(body, "no deletes") {
+		t.Fatalf("after rollback: %s", body)
+	}
+	if code, _ := call(t, ts, adminToken, "POST", "/v1/policies/9/activate", ""); code != 404 {
+		t.Fatalf("activate missing: %d", code)
+	}
+}
+
+func TestADataPlaneWaitsForTheNextPolicy(t *testing.T) {
+	ts := start(t)
+	// Nothing active yet, nothing to wait for.
+	if code, _ := call(t, ts, planeToken, "GET", "/v1/plane/policy?name=laptop&after=0&wait=0", ""); code != 304 {
+		t.Fatalf("before any policy: %d", code)
+	}
+	if code, _ := call(t, ts, planeToken, "GET", "/v1/plane/policy?name=bad%20name", ""); code != 400 {
+		t.Fatalf("bad name: %d", code)
+	}
+	got := make(chan string, 1)
+	go func() {
+		_, body := call(t, ts, planeToken, "GET", "/v1/plane/policy?name=laptop&after=0&wait=10", "")
+		got <- body
+	}()
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	call(t, ts, adminToken, "POST", "/v1/policies?activate=1", good)
+	select {
+	case body := <-got:
+		var p store.Policy
+		if err := json.Unmarshal([]byte(body), &p); err != nil || p.Version != 1 || !strings.Contains(p.Body, "no deletes") {
+			t.Fatalf("pushed: %s", body)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("the waiting plane got it late: %v", time.Since(start))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting plane never got the policy")
+	}
+	// Already has it: no change within the wait.
+	if code, _ := call(t, ts, planeToken, "GET", "/v1/plane/policy?name=laptop&after=1&wait=0", ""); code != 304 {
+		t.Fatalf("up to date: %d", code)
+	}
+	call(t, ts, planeToken, "POST", "/v1/plane/status", `{"name":"laptop","version":1,"ok":true}`)
+	_, body := call(t, ts, adminToken, "GET", "/v1/planes", "")
+	if !strings.Contains(body, `"name":"laptop","version":1,"ok":true`) {
+		t.Fatalf("planes: %s", body)
+	}
+}
+
+func TestAuditLinesAreIngestedAndSearched(t *testing.T) {
+	ts := start(t)
+	batch := `{"ts_ms":1000,"action":"forwarded","path":"/v1/messages"}
+{"kind":"mcp","ts_ms":2000,"action":"blocked","tool":"delete_repo"}
+this line is not json
+`
+	code, body := call(t, ts, planeToken, "POST", "/v1/plane/audit?name=laptop", batch)
+	if code != 202 || !strings.Contains(body, `"stored":2`) || !strings.Contains(body, `"skipped":1`) {
+		t.Fatalf("ingest: %d %s", code, body)
+	}
+	_, body = call(t, ts, adminToken, "GET", "/v1/audit?kind=mcp&action=blocked", "")
+	if strings.Count(body, "\n") != 1 || !strings.Contains(body, "delete_repo") {
+		t.Fatalf("search: %q", body)
+	}
+	huge := strings.Repeat("x", maxLine+1)
+	if code, _ := call(t, ts, planeToken, "POST", "/v1/plane/audit?name=laptop", huge); code != 413 {
+		t.Fatalf("a line too long: %d", code)
+	}
+}
