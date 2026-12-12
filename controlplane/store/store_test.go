@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -58,9 +60,10 @@ func TestAuditIsStoredQueriedAndPruned(t *testing.T) {
 		[]byte(`{"kind":"mcp","action":"blocked","tool":"delete_repo","ts_ms":` + strconv.FormatInt(time.Now().UnixMilli(), 10) + `}`),
 		[]byte(`{"action":"redacted","ts_ms":` + strconv.FormatInt(old, 10) + `}`),
 		[]byte(`not json`),
+		[]byte("{\"action\":\"forwarded\",\"bad\":\"\xff\"}"),
 		[]byte(`{"no":"action"}`),
 	})
-	if err != nil || stored != 3 || skipped != 2 {
+	if err != nil || stored != 3 || skipped != 3 {
 		t.Fatalf("stored %d skipped %d: %v", stored, skipped, err)
 	}
 	got, _ := s.Audit(ctx, Query{Kind: "mcp"})
@@ -76,6 +79,20 @@ func TestAuditIsStoredQueriedAndPruned(t *testing.T) {
 		t.Fatalf("since: %d lines", len(got))
 	}
 	_ = old
+}
+
+func TestControlCharactersInALineAreEscaped(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	s.AddAudit(ctx, "laptop", [][]byte{[]byte("{\"action\":\"forwarded\",\"note\":\"a\u009b2Jb\"}")})
+	got, _ := s.Audit(ctx, Query{})
+	if len(got) != 1 || strings.ContainsRune(string(got[0]), 0x9b) || !strings.Contains(string(got[0]), `a\u009b2Jb`) {
+		t.Fatalf("%q", got)
+	}
+	var v map[string]string
+	if json.Unmarshal(got[0], &v) != nil || v["note"] != "a\u009b2Jb" {
+		t.Fatalf("the line no longer means the same: %q", got[0])
+	}
 }
 
 func TestPlanesReport(t *testing.T) {

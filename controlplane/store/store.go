@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -232,18 +233,33 @@ func (s *Store) AddAudit(ctx context.Context, plane string, lines [][]byte) (sto
 		// Re-encoded compact: what is stored is what was parsed, with no
 		// stray bytes between its tokens.
 		var compact bytes.Buffer
-		if json.Compact(&compact, line) != nil {
+		if !utf8.Valid(line) || json.Compact(&compact, line) != nil {
 			skipped++
 			continue
 		}
 		// Kept and searched by when it arrived, not by when the plane says
 		// it happened: a plane's clock must not decide how long a line lives.
-		if _, err := stmt.ExecContext(ctx, plane, now(), rec.Kind, rec.Action, compact.String()); err != nil {
+		if _, err := stmt.ExecContext(ctx, plane, now(), rec.Kind, rec.Action, escapeControls(compact.String())); err != nil {
 			return 0, 0, err
 		}
 		stored++
 	}
 	return stored, skipped, tx.Commit()
+}
+
+// escapeControls writes control characters left raw in a JSON text as \u
+// escapes: JSON lets C1 controls through unescaped, and some terminals act
+// on them when an admin reads the audit. The JSON means the same.
+func escapeControls(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			fmt.Fprintf(&b, "\\u%04x", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // Query selects audit lines. Empty fields match everything.
