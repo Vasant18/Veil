@@ -1,0 +1,28 @@
+# A VEIL Shield policy: push it with `veilctl policy push veil-policy.toml`.
+# The same TOML as a data plane's config, without what is each plane's own
+# (listen, audit, routes, control, mcp.pins, classifier.model).
+
+mode = "enforce"
+allow_models = ["claude-opus-5", "claude-sonnet-*"]
+
+[detect]
+secrets = "redact"
+pii = "log"
+
+[limits]
+requests_per_minute = 60
+tokens_per_day = 5000000
+
+[mcp]
+on_change = "block"
+record_args = true          # lets `veilctl dryrun` replay rules that read args
+
+[[mcp.rules]]
+name = "no deletes"
+when = 'tool.startsWith("delete")'
+action = "deny"
+
+[[mcp.rules]]
+name = "writes stay in the repo"
+when = 'tool == "write_file" && !args.path.startsWith("src/")'
+action = "deny"

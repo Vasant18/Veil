@@ -338,13 +338,20 @@ mod tests {
     fn recorded_arguments_are_scrubbed_and_capped() {
         let key = crate::detect::tests::aws();
         let mut r = McpRecord::new("fs", "stdio", "to_server", "tools/call", Mode::Enforce);
-        r.args = Some(serde_json::json!({"path": "src/a.rs", "content": format!("key {key}"), key.clone(): 1}));
+        r.args = Some(
+            serde_json::json!({"path": "src/a.rs", "content": format!("key {key}"), key.clone(): 1}),
+        );
         r.scrub();
         let text = r.args.as_ref().unwrap().to_string();
         assert!(!text.contains(&key) && text.contains("src/a.rs"), "{text}");
         r.args = Some(serde_json::json!({"content": "x".repeat(MAX_ARGS)}));
         r.scrub();
-        assert!(r.args.unwrap()["_veil"].as_str().unwrap().contains("not recorded"));
+        assert!(
+            r.args.unwrap()["_veil"]
+                .as_str()
+                .unwrap()
+                .contains("not recorded")
+        );
     }
 
     #[test]

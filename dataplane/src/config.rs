@@ -538,6 +538,16 @@ action = "deny"
     }
 
     #[test]
+    fn the_example_policy_applies() {
+        let policy = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../veil-policy.example.toml"
+        ));
+        let c = Config::with_policy("", policy).unwrap();
+        assert!(c.mcp.record_args && c.allow_models.len() == 2);
+    }
+
+    #[test]
     fn a_policy_cannot_set_a_planes_own_keys() {
         for policy in [
             "listen = \"0.0.0.0:1\"",

@@ -17,8 +17,8 @@ agent (WAYNE, Claude Code, Cursor...)
    │  base URL / MCP config point at VEIL
    ▼
 ┌──────────── data plane (Rust) ────────────┐       ┌──── control plane (Go) ────┐
-│ LLM proxy: Anthropic and OpenAI formats,   │◀─gRPC─│ policies, versioned        │
-│   streamed answers inspected as they go    │config │ pushed to data planes      │
+│ LLM proxy: Anthropic and OpenAI formats,   │◀─HTTP─│ policies, versioned        │
+│   streamed answers inspected as they go    │policy │ pushed to data planes      │
 │ MCP proxy: stdio wrapper and HTTP          │       │ audit ingest and search    │
 │ detectors → policy (CEL) → allow, redact,  │──────▶│ CLI, policy dry-run against│
 │   block or log                             │events │ recorded traffic           │
@@ -39,7 +39,10 @@ Chat Completions, MCP) already exists in Go in
 
 **Policies are CEL.** The same expression language has a Go and a Rust
 implementation, so the control plane can check and dry-run a policy and the
-data plane evaluates exactly the same rule.
+data plane evaluates the same rule. They are two implementations, so a
+shared corpus of rules ([`testdata/cel-corpus.json`](testdata/cel-corpus.json))
+runs in both test suites, and the control plane refuses any function the
+data plane's evaluator does not have.
 
 ## Layout
 
@@ -47,6 +50,7 @@ data plane evaluates exactly the same rule.
 |---|---|
 | [`learn/`](learn) | The whole idea in one file: a proxy that redacts secrets from requests before they reach the model API, and streams the answer back. Read it first. |
 | [`dataplane/`](dataplane) | The `veil` binary: routes, both API formats, monitor and enforce modes, answers watched as they stream, a JSONL audit log, and the MCP firewall (`veil mcp`). |
+| [`controlplane/`](controlplane) | `veilcp`, which keeps versioned policies and the audit of every data plane, and `veilctl`, which drives it. Go, one SQLite file. |
 
 ## What can go wrong, and what VEIL does
 
@@ -308,11 +312,85 @@ the false positives on code back to 10%, so they are left out. A model trained o
 like tool results would do better; it can replace this one in the same
 directory, as long as it has the same inputs and an `INJECTION` label.
 
+## The control plane
+
+One `veilcp` keeps the policy every data plane runs. A policy is the part
+of a data plane's config that should be the same everywhere (mode, `[detect]`,
+`[limits]`, `allow_models`, `[mcp]` rules, the classifier's threshold), in
+the same TOML, so a section moves between a local config and a policy
+unchanged. Where a plane listens, its routes, its audit file and its pins
+and model paths stay its own: a policy that sets them is refused, by
+`veilctl`, by `veilcp`, and again by the plane.
+
+```sh
+cd controlplane && go build ./cmd/veilcp ./cmd/veilctl
+printf 'laptop %s\n' "$(openssl rand -hex 24)" > planes.txt && chmod 600 planes.txt
+VEILCP_ADMIN_TOKEN=$(openssl rand -hex 24) ./veilcp -db veilcp.db -planes planes.txt
+```
+
+Each data plane gets its own token, from `planes.txt`, and names the control
+plane in its config:
+
+```toml
+[control]
+url = "https://veilcp.internal:8790"
+name = "laptop"                 # checked against the token
+token_env = "VEIL_PLANE_TOKEN"  # the default
+audit = true                    # send the audit log there too (the default)
+require = false                 # true: serve nothing until the first policy
+```
+
+```sh
+export VEILCTL_TOKEN=...                       # the admin token
+veilctl policy check veil-policy.toml          # checked here, CEL rules compiled
+veilctl dryrun veil-policy.toml -since 24h     # what it would have changed
+veilctl policy push veil-policy.toml -note "writes stay in the repo"
+veilctl planes                                 # which version each plane runs
+veilctl policy activate 3                      # roll back
+veilctl audit -kind mcp -action blocked -since 1h
+```
+
+A dry run replays the audit log against a policy before it goes out:
+
+```
+veil-policy.toml, against 9 records from the last 1h0m0s:
+
+  model API calls  0: 0 newly refused, 0 newly redacted, 0 no longer redacted
+  MCP tool calls   3: 1 newly blocked, 0 no longer blocked, 0 cannot tell
+      1 by "writes stay in src"
+
+for example:
+  2026-12-13 02:48:57  write_file on fs would be blocked by "writes stay in src"
+```
+
+| Failure | Behaviour | Test |
+|---|---|---|
+| A new policy must reach every data plane | Data planes long-poll for the next active version and apply it within a second, with no restart; a request in flight finishes on the policy it started with | `TestADataPlaneWaitsForTheNextPolicy`, `a_policy_takes_effect_without_a_restart`, `scripts/e2e-control.sh` |
+| A policy with a mistake in it | Every mistake reported at once, before it is stored: unknown keys, bad values, CEL rules that do not compile or do not give true or false | `TestLocalKeysAndMistakesAreRefusedTogether`, `TestRulesTheDataPlaneCannotRunAreRefused` |
+| A rule the Go side accepts but the Rust side runs differently, or cannot run | One corpus of rules, args and answers runs in both test suites; functions the data plane lacks are refused, since a deny rule that fails there blocks every call | `TestSharedCorpus`, `the_shared_corpus_gives_the_expected_answers` |
+| A policy that applies on the control plane but not on a plane | The plane keeps the policy in force, and reports the new one as refused with why; `veilctl planes` shows it | `policies_are_followed_applied_or_refused_and_reported` |
+| A policy that would set where a plane listens, its routes or its files | Refused by `veilctl`, by `veilcp`, and by the plane | `a_policy_cannot_set_a_planes_own_keys` |
+| `--monitor` on a plane's command line | Wins over every policy's mode | `monitor_on_the_command_line_wins_over_a_policy` |
+| The control plane is down | Planes keep running on what they have, retrying with backoff; audit lines wait (up to 20,000, then the oldest go, counted), and never hold traffic up | `audit_lines_are_shipped_and_the_last_ones_sent_at_the_end` |
+| A data plane's token used to change policy, or to report as another plane | Admin and plane tokens are separate, each plane has its own, and which plane a request is from comes from its token, not what it says | `TestTokensKeepTheTwoCallersApart` |
+| A plane's clock set to keep its audit forever | Lines are kept and searched by when they arrived | `TestAuditIsStoredQueriedAndPruned` |
+| Control characters from a plane reaching an admin's terminal | Plane errors are cleaned as stored, audit lines must be UTF-8 and have controls escaped, and `veilctl` cleans what it prints | `TestControlCharactersInALineAreEscaped`, `TestPlanesReport` |
+| A rule that reads arguments, dry-run on calls whose arguments were not kept | Counted as "cannot tell", not guessed; `[mcp] record_args = true` keeps them, redacted by every detector and at most 4 KiB | `TestAPolicyIsReplayedOnRecordedTraffic`, `recorded_arguments_are_scrubbed_and_capped` |
+
+**What milestone 5 does not do yet:** one `veilcp`, one SQLite file: no
+replication, so if it is down planes keep their last policy but get no new
+one. Limits are still per plane. Tokens live in a file and the environment,
+not a secret store. A dry run replays what the audit records, not the
+bodies: limits, pins and new detector settings are not replayed, and it
+says so.
+
 ## Tests
 
 ```sh
 cargo test                                    # all offline: a fake model API on a local port, a fake MCP server in Python
 cargo clippy --all-targets -- -D warnings
+(cd controlplane && go vet ./... && go test ./...)
+scripts/e2e-control.sh                        # the real binaries together, offline
 ```
 
 ## Roadmap
@@ -324,6 +402,6 @@ cargo clippy --all-targets -- -D warnings
 | 2 | **Detectors, answers, limits** (done): personal data and random-looking strings beside secrets, each redact, log or off; answers redacted as they stream; requests and tokens limited per key; a model allowlist | Rust |
 | 3 | **MCP firewall** (done): `veil mcp wrap -- <server>` and HTTP routes; tool pinning against rug pulls, CEL rules on tool calls, tool arguments, results and descriptions scanned, hidden text stripped | Rust |
 | 4 | **ML detection** (done, off the shelf): an in-process prompt-injection classifier on tool results and tool descriptions, behind `--features ml`, measured; a model trained for tool results is left for later | Rust |
-| 5 | **Control plane**: versioned policies, pushed over gRPC, audit ingest, `veilctl`, dry-run against recorded traffic | Go |
+| 5 | **Control plane** (done): versioned policies pushed live over HTTP, rollback, per-plane tokens, audit ingest and search, `veilctl`, dry-run against recorded traffic, one CEL corpus both planes agree on | Go |
 | 6 | **Hardening and numbers**: hot reload, fail-open or fail-closed, fuzzed parsers, p50/p99 overhead under load | both |
 | 7 | **Attack it**: detection and false-positive rates against injection datasets, with WAYNE's eval harness | both |
