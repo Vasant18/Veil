@@ -156,6 +156,25 @@ impl Rules {
     }
 }
 
+/// evaluate compiles and runs one rule, as decide does: for checking that
+/// the control plane's CEL and this one agree.
+#[cfg(test)]
+fn evaluate(rule: &str, server: &str, tool: &str, args: &Value) -> Result<bool, String> {
+    let program = std::panic::catch_unwind(|| Program::compile(rule))
+        .map_err(|_| "parser panicked".to_string())?
+        .map_err(|e| e.to_string())?;
+    let mut ctx = Context::default();
+    ctx.add_variable_from_value("server", server.to_string());
+    ctx.add_variable_from_value("tool", tool.to_string());
+    ctx.add_variable_from_value("args", to_cel(args));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| program.execute(&ctx))) {
+        Ok(Ok(Cel::Bool(b))) => Ok(b),
+        Ok(Ok(other)) => Err(format!("not a bool: {other:?}")),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("evaluator panicked".into()),
+    }
+}
+
 /// to_cel converts JSON by hand: exact-precision numbers do not go through
 /// serde into CEL cleanly.
 fn to_cel(v: &Value) -> Cel {
@@ -285,6 +304,36 @@ mod tests {
         assert!(r.decide("sh", "run", &args).denied_by.is_some());
         let args: Value = serde_json::from_str(r#"{"n": 1, "cmd": ["ls"]}"#).unwrap();
         assert!(r.decide("sh", "run", &args).denied_by.is_none());
+    }
+
+    /// The corpus the control plane's tests run too: both must give the same
+    /// answer for every rule, or a policy checked there acts differently here.
+    #[test]
+    fn the_shared_corpus_gives_the_expected_answers() {
+        let corpus: Vec<Value> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../testdata/cel-corpus.json"
+        )))
+        .unwrap();
+        let mut wrong = Vec::new();
+        for case in &corpus {
+            let rule = case["rule"].as_str().unwrap();
+            let got = evaluate(
+                rule,
+                case["server"].as_str().unwrap_or("fs"),
+                case["tool"].as_str().unwrap_or("t"),
+                case.get("args").unwrap_or(&serde_json::json!({})),
+            );
+            let ok = match (&case["want"], &got) {
+                (Value::Bool(w), Ok(g)) => w == g,
+                (Value::String(e), Err(_)) => e == "error",
+                _ => false,
+            };
+            if !ok {
+                wrong.push(format!("{rule}: want {}, got {got:?}", case["want"]));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

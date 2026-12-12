@@ -3,3 +3,6 @@
 /veil.toml
 /veil-audit.jsonl
 /models
+/controlplane/veilcp
+/controlplane/veilctl
+*.db
