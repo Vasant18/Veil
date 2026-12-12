@@ -163,7 +163,7 @@ pub fn inspect_with(
     let mut blank = Vec::new();
     for (part, kind) in walk.scanner.joined() {
         walk.tally.add(part, &[detect::classifier_hit(kind)]);
-        if policy.classifier == Act::Redact {
+        if detect::withholds(kind, policy) {
             blank.push(part);
         }
     }
@@ -513,7 +513,37 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(found(&i).is_empty(), "{:?}", found(&i));
+        // Through, and noted as such.
+        assert_eq!(found(&i), [("classifier_unchecked", Part::ToolResult, 1)]);
+        let withhold = Policy {
+            classifier: Act::Redact,
+            ..Policy::default()
+        };
+        let run = |body: &str| {
+            inspect_with(
+                Some(Format::Openai),
+                body.as_bytes(),
+                None,
+                &withhold,
+                Some(&c),
+                true,
+            )
+            .unwrap()
+        };
+        assert!(
+            String::from_utf8(run(body).enforced.unwrap())
+                .unwrap()
+                .contains("BREAKS")
+        );
+        // Too long to read whole is the sender's doing: flagged even so.
+        let long = format!(
+            r#"{{"messages":[{{"role":"tool","content":"{}"}}]}}"#,
+            "words here and there ".repeat(10_000)
+        );
+        assert_eq!(
+            found(&run(&long)),
+            [("classifier_partial", Part::ToolResult, 1)]
+        );
     }
 
     #[test]

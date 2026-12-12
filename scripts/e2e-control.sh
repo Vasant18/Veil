@@ -41,6 +41,7 @@ upstream = "http://127.0.0.1:1"
 format = "anthropic"
 T
 "$veil" -c veil.toml 2> veil.log &
+vp=$!
 sleep 4
 call() {
 	curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:18798/v1/messages -H 'x-api-key: k' -H 'content-type: application/json' \
@@ -80,6 +81,15 @@ session > second.txt
 check "before the rule, the write went through" "$(grep -c '"id":2,"result":{"content"' first.txt)" 1
 check "after it, the same write is blocked" "$(grep -c 'VEIL blocked this call to write_file' second.txt)" 1
 check "and the write inside src still goes" "$(grep -c '"id":3,"result":{"content"' second.txt)" 1
+
+# The config file, changed under a running VEIL, then SIGHUP.
+printf '[limits]\nrequests_per_minute = 1\n' >> veil.toml
+kill -HUP "$vp" && sleep 1
+check "a reload applies the file's new limit" "$(call) $(call)" "502 429"
+printf 'mode = "loud"\n' >> veil.toml
+kill -HUP "$vp" && sleep 1
+check "a broken file is refused on reload" "$(grep -c 'reload refused' veil.log)" 1
+check "and VEIL still runs" "$(kill -0 "$vp" && echo up)" up
 
 if [ "$fails" -gt 0 ]; then
 	echo "$fails failed; logs in $work" && trap - EXIT && exit 1

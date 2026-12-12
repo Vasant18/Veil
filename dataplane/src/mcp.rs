@@ -613,7 +613,7 @@ pub(crate) fn scan(
     let limit = scanner.short_limit();
     for (part, kind) in scanner.joined() {
         tally.add(part, &[detect::classifier_hit(kind)]);
-        if scanner.policy().classifier == detect::Act::Redact {
+        if detect::withholds(kind, &scanner.policy()) {
             changed |= blank_short(v, limit);
         }
     }

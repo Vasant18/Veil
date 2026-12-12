@@ -131,8 +131,7 @@ async fn policies_are_followed_applied_or_refused_and_reported() {
     let local = "mode = \"enforce\"\n";
     let follow = tokio::spawn(control::follow(
         client(&url, "VEIL_TEST_TOKEN_FOLLOW"),
-        local.into(),
-        false,
+        control::Base::shared(local.into(), false),
         move |c| a.lock().unwrap().push(c),
         Some(first_tx),
     ));
@@ -185,8 +184,7 @@ async fn monitor_on_the_command_line_wins_over_a_policy() {
     let (first_tx, first_rx) = oneshot::channel();
     let follow = tokio::spawn(control::follow(
         client(&url, "VEIL_TEST_TOKEN_MONITOR"),
-        String::new(),
-        true,
+        control::Base::shared(String::new(), true),
         move |c| a.lock().unwrap().push(c),
         Some(first_tx),
     ));
@@ -229,4 +227,51 @@ fn a_missing_token_is_an_error_at_start() {
     };
     let err = ControlClient::new(&c).err().unwrap();
     assert!(err.contains("VEIL_TEST_TOKEN_UNSET"));
+}
+
+#[tokio::test]
+async fn a_reload_keeps_the_policy_in_force_and_names_what_needs_a_restart() {
+    let (url, _seen) = fake(vec!["allow_models = [\"claude-haiku-*\"]\n"]).await;
+    let base = control::Base::shared("mode = \"monitor\"\n".into(), false);
+    let applied = Arc::new(Mutex::new(Vec::<Config>::new()));
+    let a = applied.clone();
+    let (first_tx, first_rx) = oneshot::channel();
+    let follow = tokio::spawn(control::follow(
+        client(&url, "VEIL_TEST_TOKEN_RELOAD"),
+        base.clone(),
+        move |c| a.lock().unwrap().push(c),
+        Some(first_tx),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), first_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    follow.abort();
+
+    let a = applied.clone();
+    let apply = move |c: Config| a.lock().unwrap().push(c);
+    let restart = control::reload(
+        &base,
+        "mode = \"monitor\"\nlisten = \"127.0.0.1:9\"\n[limits]\nrequests_per_minute = 5\n".into(),
+        &apply,
+    )
+    .unwrap();
+    assert_eq!(restart, ["listen"]);
+    {
+        let applied = applied.lock().unwrap();
+        let last = applied.last().unwrap();
+        // The new file's limit, under the policy still in force.
+        assert_eq!(last.limits.requests_per_minute, Some(5));
+        assert_eq!(last.allow_models, ["claude-haiku-*"]);
+    }
+    // A file that does not parse changes nothing.
+    let before = applied.lock().unwrap().len();
+    assert!(control::reload(&base, "mode = \"loud\"\n".into(), &apply).is_err());
+    assert_eq!(applied.lock().unwrap().len(), before);
+    assert!(
+        base.lock()
+            .unwrap()
+            .text
+            .contains("requests_per_minute = 5")
+    );
 }

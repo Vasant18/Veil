@@ -182,14 +182,100 @@ fn url_escape(s: &str) -> String {
         .collect()
 }
 
+/// Base is what each policy is laid over, and what a reload replaces: the
+/// config file's text, and the policy last applied.
+pub struct Base {
+    pub text: String,
+    pub policy: Option<String>,
+    /// --monitor on the command line: every config runs in monitor mode.
+    pub monitor: bool,
+}
+
+pub type Shared = std::sync::Arc<std::sync::Mutex<Base>>;
+
+impl Base {
+    pub fn shared(text: String, monitor: bool) -> Shared {
+        std::sync::Arc::new(std::sync::Mutex::new(Base {
+            text,
+            policy: None,
+            monitor,
+        }))
+    }
+
+    /// with is the config with policy (or none) laid over the file's text.
+    fn with(&self, policy: Option<&str>) -> Result<Config, String> {
+        let mut cfg = match policy {
+            Some(p) => Config::with_policy(&self.text, p)?,
+            None => Config::parse(&self.text)?,
+        };
+        if self.monitor {
+            cfg.mode = Mode::Monitor;
+        }
+        Ok(cfg)
+    }
+}
+
+/// reload takes the config file's new text and applies it, under the
+/// policy in force. It returns what changed that needs a restart to take
+/// effect; a config that does not parse, alone or under the policy, changes
+/// nothing.
+pub fn reload(
+    base: &Shared,
+    text: String,
+    apply: impl Fn(Config),
+) -> Result<Vec<&'static str>, String> {
+    let new_local = Config::parse(&text).map_err(|e| format!("config: {e}"))?;
+    let mut b = base.lock().unwrap();
+    let old_local = Config::parse(&b.text).ok();
+    let old_text = std::mem::replace(&mut b.text, text);
+    let policy = b.policy.clone();
+    match b.with(policy.as_deref()) {
+        Ok(cfg) => apply(cfg),
+        Err(e) => {
+            b.text = old_text;
+            return Err(e);
+        }
+    }
+    Ok(old_local.map_or_else(Vec::new, |old| needs_restart(&old, &new_local)))
+}
+
+/// needs_restart names what a running VEIL takes only at start.
+fn needs_restart(old: &Config, new: &Config) -> Vec<&'static str> {
+    let control = |c: &Config| {
+        c.control.as_ref().map(|c| {
+            (
+                c.url.to_string(),
+                c.name.clone(),
+                c.token_env.clone(),
+                c.audit,
+                c.require,
+            )
+        })
+    };
+    let mut out = Vec::new();
+    if old.listen != new.listen {
+        out.push("listen");
+    }
+    if old.audit != new.audit {
+        out.push("audit");
+    }
+    if control(old) != control(new) {
+        out.push("control");
+    }
+    if old.classifier.model != new.classifier.model
+        || old.classifier.threads != new.classifier.threads
+    {
+        out.push("classifier.model and classifier.threads");
+    }
+    out
+}
+
 /// follow applies every policy the control plane makes active, laid over
-/// local (the config file's text), for as long as it runs. With monitor set,
-/// every policy is applied in monitor mode, whatever it says. first is sent
-/// once the first policy is in force.
+/// the base, for as long as it runs. first is sent once the first policy is
+/// in force.
 pub async fn follow(
     client: std::sync::Arc<ControlClient>,
-    local: String,
-    monitor: bool,
+    base: Shared,
     apply: impl Fn(Config) + Send + 'static,
     mut first: Option<oneshot::Sender<()>>,
 ) {
@@ -221,15 +307,21 @@ pub async fn follow(
         backoff = Duration::from_secs(1);
         last_error.clear();
         after = pushed.version;
-        let result = Config::with_policy(&local, &pushed.body).map(|mut cfg| {
-            if monitor {
-                cfg.mode = Mode::Monitor;
-            }
-            cfg
-        });
-        let error = match result {
-            Ok(cfg) => {
+        // Built and applied under the lock, so a reload of the config file
+        // in between cannot have its newer config replaced by this older one.
+        let result = {
+            let mut b = base.lock().unwrap();
+            let r = b.with(Some(&pushed.body));
+            if let Ok(cfg) = r {
                 apply(cfg);
+                b.policy = Some(pushed.body.clone());
+                Ok(())
+            } else {
+                r.map(|_| ())
+            }
+        };
+        let error = match result {
+            Ok(()) => {
                 eprintln!(
                     "veil: control: policy {} ({}) is in force",
                     pushed.version, pushed.hash

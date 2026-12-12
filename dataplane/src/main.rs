@@ -186,6 +186,11 @@ async fn main() -> ExitCode {
     let proxy = Proxy::with_classifier(cfg, audit, classifier);
     let mut shipper = None;
     let mut follower = None;
+    let base = control::Base::shared(text.clone(), args.monitor);
+    let reloader = args
+        .config
+        .clone()
+        .map(|path| tokio::spawn(reload_on_hangup(path, base.clone(), proxy.clone())));
     if let Some((c, client)) = control {
         if c.audit {
             shipper = Some(tokio::spawn(control::ship(client.clone(), ship_rx)));
@@ -194,8 +199,7 @@ async fn main() -> ExitCode {
         let p = proxy.clone();
         follower = Some(tokio::spawn(control::follow(
             client,
-            text.clone(),
-            args.monitor,
+            base.clone(),
             move |cfg| p.apply(cfg),
             Some(first_tx),
         )));
@@ -211,8 +215,9 @@ async fn main() -> ExitCode {
     proxy::serve(listener, proxy, shutdown()).await;
     // The follower holds the proxy, and the proxy the audit log: with it
     // gone, every Audit handle is, and the writer drains the queue and ends.
-    if let Some(f) = follower {
-        f.abort();
+    for task in [follower, reloader].into_iter().flatten() {
+        task.abort();
+        let _ = task.await;
     }
     if tokio::time::timeout(Duration::from_secs(5), writer)
         .await
@@ -229,6 +234,46 @@ async fn main() -> ExitCode {
     }
     eprintln!("veil: stopped");
     ExitCode::SUCCESS
+}
+
+/// reload_on_hangup reads the config file again on SIGHUP and applies it,
+/// under the control plane's policy if one is in force. A config that does
+/// not parse changes nothing.
+async fn reload_on_hangup(path: std::path::PathBuf, base: control::Shared, proxy: Arc<Proxy>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut hup) = signal(SignalKind::hangup()) else {
+            eprintln!("veil: cannot listen for SIGHUP: the config is not reloaded");
+            return;
+        };
+        while hup.recv().await.is_some() {
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!(
+                        "veil: reload: {}: {e}; the config in force stays",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            match control::reload(&base, text, |cfg| proxy.apply(cfg)) {
+                Ok(restart) => {
+                    eprintln!("veil: reloaded {}", path.display());
+                    if !restart.is_empty() {
+                        eprintln!(
+                            "veil: reload: {} changed, which takes effect on a restart",
+                            restart.join(", ")
+                        );
+                    }
+                }
+                Err(e) => eprintln!("veil: reload refused, the config in force stays: {e}"),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, base, proxy);
 }
 
 type Connected = Option<(veil::config::Control, Arc<ControlClient>)>;
@@ -321,8 +366,7 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
                 };
                 follower = Some(tokio::spawn(control::follow(
                     client,
-                    text.to_string(),
-                    monitor,
+                    control::Base::shared(text.to_string(), monitor),
                     apply,
                     Some(first_tx),
                 )));

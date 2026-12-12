@@ -119,6 +119,8 @@ pub const PROMPT_INJECTION: &str = "prompt_injection";
 pub const CLASSIFIER_FAILED: &str = "classifier_failed";
 /// A string too long for the classifier to read whole: it counts as flagged.
 pub const CLASSIFIER_PARTIAL: &str = "classifier_partial";
+/// The classifier failed on a string, and fail is open: it went on, noted.
+pub const CLASSIFIER_UNCHECKED: &str = "classifier_unchecked";
 
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     use Category::*;
@@ -508,11 +510,11 @@ impl Scanner {
         // would carry a redaction from one of them to all of it.
         hits.push(Hit {
             kind,
-            category: Category::Classifier,
+            category: category_of(kind),
             start: 0,
             end: text.len(),
         });
-        if self.policy.classifier == Act::Redact {
+        if withholds(kind, &self.policy) {
             clean = Some(marker(kind));
         }
         (clean, hits)
@@ -577,7 +579,10 @@ pub const STRUCTURAL: &[&str] = &[
 fn kind_of(v: Verdict, fail_open: bool) -> Option<&'static str> {
     match v {
         Verdict::Clean => None,
-        Verdict::Failed(_) | Verdict::Unread if fail_open => None,
+        // Only a failure of the model's own. A string too long to read whole
+        // is a length the sender chose, so it stays flagged whatever the
+        // fail setting: open must not be a switch an attacker can throw.
+        Verdict::Failed(_) if fail_open => Some(CLASSIFIER_UNCHECKED),
         Verdict::Flagged { .. } => Some(PROMPT_INJECTION),
         Verdict::Failed(_) => Some(CLASSIFIER_FAILED),
         Verdict::Unread => Some(CLASSIFIER_PARTIAL),
@@ -588,10 +593,26 @@ fn kind_of(v: Verdict, fail_open: bool) -> Option<&'static str> {
 pub fn classifier_hit(kind: &'static str) -> Hit {
     Hit {
         kind,
-        category: Category::Classifier,
+        category: category_of(kind),
         start: 0,
         end: 0,
     }
+}
+
+/// A string the classifier let through unchecked is noted as an injection
+/// sign, which the policy logs or redacts like one; the classifier's own
+/// act would claim a redaction that never happens.
+fn category_of(kind: &str) -> Category {
+    if kind == CLASSIFIER_UNCHECKED {
+        Category::Injection
+    } else {
+        Category::Classifier
+    }
+}
+
+/// withholds reports whether a classifier finding withholds what it is on.
+pub fn withholds(kind: &str, policy: &Policy) -> bool {
+    kind != CLASSIFIER_UNCHECKED && policy.classifier == Act::Redact
 }
 
 fn digits(s: &str) -> Vec<u32> {
