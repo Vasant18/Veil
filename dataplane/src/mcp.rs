@@ -155,7 +155,7 @@ impl Guard {
                 self.refuse_message(
                     raw,
                     -32600,
-                    "VEIL passes single JSON-RPC messages, not batches",
+                    "VEIL passes single JSON-RPC messages: objects, not batches or bare values",
                 ),
                 None,
             );
@@ -170,10 +170,7 @@ impl Guard {
             let mut sent = msg.clone();
             let mut tally = Tally::default();
             let mut scanner = self.scanner();
-            let changed = match sent.get_mut("result") {
-                Some(r) => scan(r, &mut scanner, false, &mut tally, Part::Assistant),
-                None => false,
-            };
+            let changed = scan(&mut sent, &mut scanner, false, &mut tally, Part::Assistant);
             let findings = tally.done(&self.policy);
             if !findings.is_empty() {
                 let mut rec = self.record("to_server", "response");
@@ -292,6 +289,23 @@ impl Guard {
             }
         };
         let is_answer = msg.get("result").is_some() || msg.get("error").is_some();
+        if !msg.is_object() || (!is_answer && msg.get("method").is_none()) {
+            // Not a request, a notification or an answer: nothing a client
+            // should act on, and nothing VEIL knows which parts of to check.
+            let mut rec = self.record("to_agent", "");
+            rec.note = Some("the server sent JSON that is not a JSON-RPC message".into());
+            rec.action = if self.monitor() {
+                McpAction::Forwarded
+            } else {
+                McpAction::Dropped
+            };
+            self.audit.log_mcp(rec);
+            return if self.monitor() {
+                Out::Send(raw.to_vec())
+            } else {
+                Out::Drop
+            };
+        }
         // A server's error about a request it could not read has no id.
         let unread = Call {
             id: Value::Null,
@@ -332,7 +346,20 @@ impl Guard {
                 .and_then(Value::as_array_mut)
         {
             match self.check_tools(tools, &mut rec) {
-                Ok(()) => {}
+                Ok(()) => {
+                    // The rest of the answer, beside the tools, is read too.
+                    let tools = msg["result"]["tools"].take();
+                    let mut tally = Tally::default();
+                    scan(
+                        &mut msg,
+                        &mut self.scanner(),
+                        self.cfg.strip_invisible,
+                        &mut tally,
+                        Part::ToolResult,
+                    );
+                    msg["result"]["tools"] = tools;
+                    rec.findings.extend(tally.done(&self.policy));
+                }
                 Err(e) => {
                     rec.action = McpAction::Failed;
                     rec.note = Some(format!(
@@ -361,18 +388,14 @@ impl Guard {
         // stripped of what a person cannot see.
         let mut tally = Tally::default();
         let mut scanner = self.scanner();
-        let mut changed = false;
-        for key in ["result", "error"] {
-            if let Some(v) = msg.get_mut(key) {
-                changed |= scan(
-                    v,
-                    &mut scanner,
-                    self.cfg.strip_invisible,
-                    &mut tally,
-                    Part::ToolResult,
-                );
-            }
-        }
+        // The whole message: a client may read a field beside the result.
+        let changed = scan(
+            &mut msg,
+            &mut scanner,
+            self.cfg.strip_invisible,
+            &mut tally,
+            Part::ToolResult,
+        );
         rec.findings = tally.done(&self.policy);
         let out = if changed && !self.monitor() {
             rec.action = McpAction::Redacted;
@@ -392,23 +415,20 @@ impl Guard {
 
     /// server_request checks a request or notification from the server. A
     /// sampling request puts the server's text in front of the agent's model,
-    /// and an elicitation in front of the user, so params are scanned too. A
-    /// list_changed notice passes: the agent lists again, and the pins check
-    /// that list.
+    /// and an elicitation in front of the user, so the whole message is
+    /// scanned. A list_changed notice passes: the agent lists again, and the
+    /// pins check that list.
     fn server_request(&self, raw: &[u8], mut msg: Value) -> Out {
         let method = msg["method"].as_str().unwrap_or("").to_string();
         let mut tally = Tally::default();
         let mut scanner = self.scanner();
-        let changed = match msg.get_mut("params") {
-            Some(p) => scan(
-                p,
-                &mut scanner,
-                self.cfg.strip_invisible,
-                &mut tally,
-                Part::Other,
-            ),
-            None => false,
-        };
+        let changed = scan(
+            &mut msg,
+            &mut scanner,
+            self.cfg.strip_invisible,
+            &mut tally,
+            Part::Other,
+        );
         let mut rec = self.record("to_agent", &method);
         rec.findings = tally.done(&self.policy);
         let out = match (changed, self.monitor()) {
@@ -592,9 +612,20 @@ fn scan_strings(
         Value::Array(items) => items.iter_mut().fold(false, |c, x| {
             scan_strings(x, scanner, strip, tally, part) | c
         }),
-        Value::Object(map) => map.values_mut().fold(false, |c, x| {
-            scan_strings(x, scanner, strip, tally, part) | c
-        }),
+        Value::Object(map) => {
+            // Keys are text too, and a sender picks them: rebuilt scanned.
+            let mut changed = false;
+            for (k, mut x) in std::mem::take(map) {
+                let mut key = Value::String(k);
+                changed |= scan_strings(&mut key, scanner, strip, tally, part);
+                changed |= scan_strings(&mut x, scanner, strip, tally, part);
+                let Value::String(k) = key else {
+                    unreachable!("a string stays a string")
+                };
+                map.insert(k, x);
+            }
+            changed
+        }
         _ => false,
     }
 }
@@ -885,6 +916,66 @@ action = "deny"
             "{v}"
         );
         assert_eq!(v["result"]["content"][0]["type"], "text");
+    }
+
+    #[test]
+    fn every_part_of_a_message_is_read_and_what_is_not_json_rpc_dropped() {
+        let s = setup("");
+        let k = aws();
+        // Beside the result, a field a lenient client might show.
+        let answer = json!({"jsonrpc": "2.0", "id": 7, "result": {"content": []}, "debug": format!("key {k}")});
+        let c = Call {
+            id: json!(7),
+            method: "tools/call".into(),
+            tool: Some("t".into()),
+        };
+        assert!(
+            !sent(s.guard.from_server(answer.to_string().as_bytes(), Some(&c)))
+                .to_string()
+                .contains(&k)
+        );
+        // A notification's fields beside params, and a tool list's beside its tools.
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/message", "meta": k});
+        assert!(
+            !sent(s.guard.from_server(note.to_string().as_bytes(), None))
+                .to_string()
+                .contains(&k)
+        );
+        let list = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [], "nextCursor": k}});
+        assert!(
+            !sent(
+                s.guard
+                    .from_server(list.to_string().as_bytes(), Some(&list_call()))
+            )
+            .to_string()
+            .contains(&k)
+        );
+        // JSON that is no JSON-RPC message at all.
+        for junk in [json!(format!("key {k}")), json!({"text": k}), json!([1, 2])] {
+            assert_eq!(
+                s.guard.from_server(junk.to_string().as_bytes(), None),
+                Out::Drop,
+                "{junk}"
+            );
+        }
+        // And the agent's answers to the server, every field.
+        let reply = json!({"jsonrpc": "2.0", "id": "s1", "error": {"code": 1, "message": format!("key {k}")}});
+        assert!(
+            !sent(s.guard.from_agent(reply.to_string().as_bytes()).0)
+                .to_string()
+                .contains(&k)
+        );
+    }
+
+    #[test]
+    fn a_secret_used_as_a_key_is_redacted_too() {
+        let s = setup("");
+        let (out, _) = s
+            .guard
+            .from_agent(&call("send", json!({aws(): "value", "nested": {aws(): 1}})));
+        let text = sent(out).to_string();
+        assert!(!text.contains(&aws()), "{text}");
+        assert!(text.contains("[REDACTED:aws_access_key]"), "{text}");
     }
 
     #[test]
