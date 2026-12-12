@@ -49,7 +49,12 @@ type MCP struct {
 	OnNew          string `toml:"on_new,omitempty"`
 	StripInvisible *bool  `toml:"strip_invisible,omitempty"`
 	Default        string `toml:"default,omitempty"`
-	Rules          []Rule `toml:"rules,omitempty"`
+	// RecordArgs has data planes log each tool call's arguments, redacted,
+	// so a dry run can replay rules that read them.
+	RecordArgs *bool  `toml:"record_args,omitempty"`
+	Rules      []Rule `toml:"rules,omitempty"`
+
+	compiled []*Program
 }
 
 type Rule struct {
@@ -186,9 +191,11 @@ func (p *Policy) check() []error {
 				add(fmt.Errorf("%s needs an action", where))
 			}
 			add(oneOf(where+" action", r.Action, "deny", "allow", "log"))
-			if _, err := Compile(r.When); err != nil {
+			prg, err := Compile(r.When)
+			if err != nil {
 				add(fmt.Errorf("%s: %w", where, err))
 			}
+			m.compiled = append(m.compiled, prg)
 		}
 	}
 	if c := p.Classifier; c != nil {
@@ -203,6 +210,83 @@ func (p *Policy) check() []error {
 		}
 	}
 	return errs
+}
+
+// Decision is what a policy's rules make of one tool call, as the data plane
+// decides it: rules in order, the first deny or allow decides, log rules are
+// noted, and a rule that fails counts as matched if it denies.
+type Decision struct {
+	DeniedBy string
+	Noted    []string
+	// Failed names rules that could not be evaluated.
+	Failed []string
+}
+
+// Decide runs the policy's MCP rules on one call. ok is false when the
+// policy sets no rules, and so says nothing about calls.
+func (p *Policy) Decide(server, tool string, args []byte) (d Decision, ok bool) {
+	if p.MCP == nil || (len(p.MCP.Rules) == 0 && p.MCP.Default == "") {
+		return d, false
+	}
+	for i, r := range p.MCP.Rules {
+		matched, err := p.MCP.compiled[i].Eval(server, tool, args)
+		if err != nil {
+			d.Failed = append(d.Failed, r.Name)
+			matched = r.Action == "deny"
+		}
+		if !matched {
+			continue
+		}
+		switch r.Action {
+		case "deny":
+			d.DeniedBy = r.Name
+			return d, true
+		case "allow":
+			return d, true
+		default:
+			d.Noted = append(d.Noted, r.Name)
+		}
+	}
+	if p.MCP.Default == "deny" {
+		d.DeniedBy = "default"
+	}
+	return d, true
+}
+
+// ModelAllowed reports whether the allowlist lets a model through, as the
+// data plane reads it: exact, or a prefix ending in *. ok is false when the
+// policy sets no allowlist.
+func (p *Policy) ModelAllowed(model string) (allowed, ok bool) {
+	if len(p.AllowModels) == 0 {
+		return true, false
+	}
+	for _, m := range p.AllowModels {
+		if prefix, star := strings.CutSuffix(m, "*"); star && strings.HasPrefix(model, prefix) || m == model {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// Act is what the policy does with a category of finding, or "" when it does
+// not say.
+func (p *Policy) Act(category string) string {
+	if p.Detect == nil {
+		return ""
+	}
+	switch category {
+	case "secret":
+		return p.Detect.Secrets
+	case "pii":
+		return p.Detect.PII
+	case "entropy":
+		return p.Detect.Entropy
+	case "injection":
+		return p.Detect.Injection
+	case "classifier":
+		return p.Detect.Classifier
+	}
+	return ""
 }
 
 // Normal is the policy as the control plane stores and sends it: re-encoded,

@@ -80,6 +80,7 @@ struct McpFile {
     on_new: OnNew,
     strip_invisible: bool,
     default: rules::Action,
+    record_args: bool,
     rules: Vec<rules::RuleFile>,
 }
 
@@ -91,6 +92,7 @@ impl Default for McpFile {
             on_new: OnNew::Allow,
             strip_invisible: true,
             default: rules::Action::Allow,
+            record_args: false,
             rules: Vec::new(),
         }
     }
@@ -104,6 +106,9 @@ pub struct McpConfig {
     pub on_new: OnNew,
     /// Remove invisible characters from tool descriptions and results.
     pub strip_invisible: bool,
+    /// Log each tool call's arguments, redacted, so a dry run can replay
+    /// rules that read them.
+    pub record_args: bool,
     pub rules: Rules,
 }
 
@@ -257,6 +262,7 @@ impl Config {
                 on_change: f.mcp.on_change,
                 on_new: f.mcp.on_new,
                 strip_invisible: f.mcp.strip_invisible,
+                record_args: f.mcp.record_args,
                 rules: Rules::compile(f.mcp.rules, f.mcp.default)?,
             },
             routes: Vec::new(),

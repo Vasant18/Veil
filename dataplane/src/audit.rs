@@ -147,8 +147,30 @@ pub struct McpRecord {
     pub held_back: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// A tool call's arguments, when [mcp] record_args is set: redacted
+    /// by every detector as the record is written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "is_zero_u64")]
     pub audit_dropped: u64,
+}
+
+/// The most of a call's arguments recorded, as JSON.
+const MAX_ARGS: usize = 4096;
+
+fn scrub_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => *s = crate::detect::scrub(s),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(scrub_value),
+        serde_json::Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut x) in old {
+                scrub_value(&mut x);
+                map.insert(crate::detect::scrub(&k), x);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl McpRecord {
@@ -176,6 +198,7 @@ impl McpRecord {
             pinned: Vec::new(),
             held_back: Vec::new(),
             note: None,
+            args: None,
             audit_dropped: 0,
         }
     }
@@ -188,6 +211,12 @@ impl McpRecord {
         self.rules_noted.iter_mut().for_each(clean);
         self.pinned.iter_mut().for_each(clean);
         self.held_back.iter_mut().for_each(clean);
+        if let Some(a) = self.args.as_mut() {
+            scrub_value(a);
+            if a.to_string().len() > MAX_ARGS {
+                *a = serde_json::json!({"_veil": format!("arguments over {MAX_ARGS} bytes are not recorded")});
+            }
+        }
     }
 }
 
@@ -304,6 +333,19 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_arguments_are_scrubbed_and_capped() {
+        let key = crate::detect::tests::aws();
+        let mut r = McpRecord::new("fs", "stdio", "to_server", "tools/call", Mode::Enforce);
+        r.args = Some(serde_json::json!({"path": "src/a.rs", "content": format!("key {key}"), key.clone(): 1}));
+        r.scrub();
+        let text = r.args.as_ref().unwrap().to_string();
+        assert!(!text.contains(&key) && text.contains("src/a.rs"), "{text}");
+        r.args = Some(serde_json::json!({"content": "x".repeat(MAX_ARGS)}));
+        r.scrub();
+        assert!(r.args.unwrap()["_veil"].as_str().unwrap().contains("not recorded"));
+    }
 
     #[test]
     fn records_are_scrubbed_before_they_are_written() {

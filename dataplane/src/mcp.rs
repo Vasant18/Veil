@@ -207,6 +207,9 @@ impl Guard {
             .unwrap_or_else(|| json!({}));
         let mut rec = self.record("to_server", &method);
         rec.tool = Some(tool.clone());
+        if self.cfg.record_args {
+            rec.args = Some(args.clone());
+        }
         let decision = self.cfg.rules.decide(&self.server, &tool, &args);
         rec.rules_noted = decision.noted;
         if let Some(rule) = decision.denied_by {

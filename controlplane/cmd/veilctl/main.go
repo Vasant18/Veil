@@ -26,7 +26,9 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
+	dryrunReport "github.com/Vasant18/veil/controlplane/dryrun"
 	"github.com/Vasant18/veil/controlplane/policy"
 	"github.com/Vasant18/veil/controlplane/store"
 )
@@ -168,7 +170,7 @@ func policyCmd(sub string, args []string, out io.Writer) error {
 			if p.Active {
 				mark = " *"
 			}
-			fmt.Fprintf(w, "%d%s\t%s\t%s\t%s\n", p.Version, mark, p.Hash, when(p.CreatedMs), p.Note)
+			fmt.Fprintf(w, "%d%s\t%s\t%s\t%s\n", p.Version, mark, p.Hash, when(p.CreatedMs), clean(p.Note))
 		}
 		return w.Flush()
 	case "show":
@@ -228,6 +230,17 @@ func fileArg(fs *flag.FlagSet, args []string) (string, error) {
 	return file, nil
 }
 
+// clean makes text safe for a terminal: what a data plane sends (a tool's
+// name, a model, an error) could otherwise carry control sequences.
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
 func when(ms int64) string {
 	if ms == 0 {
 		return "never"
@@ -256,7 +269,7 @@ func planes(out io.Writer) error {
 		case p.Version == 0:
 			state = "waiting"
 		case !p.OK:
-			state = "REFUSED: " + p.Error
+			state = "REFUSED: " + clean(p.Error)
 		}
 		fmt.Fprintf(w, "%s\t%d\t%s\t%s\n", p.Name, p.Version, state, when(p.SeenMs))
 	}
@@ -308,6 +321,30 @@ func dryrun(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_, err = out.Write(body)
-	return err
+	var r dryrunReport.Report
+	if err := json.Unmarshal(body, &r); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "%s, against %d records from the last %s:\n\n", file, r.Records, *since)
+	fmt.Fprintf(out, "  model API calls  %d: %d newly refused, %d newly redacted, %d no longer redacted\n",
+		r.HTTP.Requests, r.HTTP.NewlyRefused, r.HTTP.NewlyRedacted, r.HTTP.NoLongerRedacted)
+	fmt.Fprintf(out, "  MCP tool calls   %d: %d newly blocked, %d no longer blocked, %d cannot tell\n",
+		r.MCP.ToolCalls, r.MCP.NewlyBlocked, r.MCP.NoLongerBlocked, r.MCP.CannotTell)
+	for rule, n := range r.MCP.ByRule {
+		fmt.Fprintf(out, "      %d by %q\n", n, clean(rule))
+	}
+	if r.MCP.CannotTell > 0 {
+		fmt.Fprintln(out, "      (rules that read args need the calls' arguments: set [mcp] record_args = true)")
+	}
+	if len(r.Examples) > 0 {
+		fmt.Fprintln(out, "\nfor example:")
+		for _, e := range r.Examples {
+			fmt.Fprintf(out, "  %s  %s\n", when(e.TsMs), clean(e.What))
+		}
+	}
+	fmt.Fprintln(out, "\nnot replayed:")
+	for _, u := range r.Unchecked {
+		fmt.Fprintf(out, "  - %s\n", u)
+	}
+	return nil
 }

@@ -155,6 +155,21 @@ func TestADataPlaneWaitsForTheNextPolicy(t *testing.T) {
 	}
 }
 
+func TestADryRunReplaysTheAuditWithoutChangingAnything(t *testing.T) {
+	ts := start(t)
+	call(t, ts, planeToken, "POST", "/v1/plane/audit", `{"kind":"mcp","action":"forwarded","server":"gh","direction":"to_server","method":"tools/call","tool":"delete_repo"}`+"\n")
+	code, body := call(t, ts, adminToken, "POST", "/v1/dryrun", good)
+	if code != 200 || !strings.Contains(body, `"newly_blocked":1`) || !strings.Contains(body, "no deletes") {
+		t.Fatalf("dry run: %d %s", code, body)
+	}
+	if _, body := call(t, ts, adminToken, "GET", "/v1/policies", ""); body != "null\n" {
+		t.Fatalf("a dry run stored a policy: %s", body)
+	}
+	if code, _ := call(t, ts, planeToken, "POST", "/v1/dryrun", good); code != 401 {
+		t.Fatalf("a plane ran a dry run: %d", code)
+	}
+}
+
 func TestAuditLinesAreIngestedAndSearched(t *testing.T) {
 	ts := start(t)
 	batch := `{"ts_ms":1000,"action":"forwarded","path":"/v1/messages"}

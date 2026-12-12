@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Vasant18/veil/controlplane/dryrun"
 	"github.com/Vasant18/veil/controlplane/policy"
 	"github.com/Vasant18/veil/controlplane/store"
 )
@@ -32,6 +33,7 @@ const (
 	maxPolicy = 1 << 20
 	maxAudit  = 8 << 20
 	maxLine   = 1 << 20
+	maxReplay = 100000
 	// The longest a data plane waits for a new policy before asking again.
 	maxWait = 30 * time.Second
 )
@@ -359,6 +361,32 @@ func (s *Server) planeAudit(w http.ResponseWriter, r *http.Request) {
 	reply(w, http.StatusAccepted, map[string]int{"stored": stored, "skipped": skipped})
 }
 
+// dryrun replays the audit since ?since_ms (a day by default) against the
+// policy in the body, without storing it.
 func (s *Server) dryrun(w http.ResponseWriter, r *http.Request) {
-	fail(w, http.StatusNotImplemented, "dry runs come in the next step")
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPolicy))
+	if err != nil {
+		fail(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
+	p, err := policy.Parse(body)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	q := r.URL.Query()
+	since, err := strconv.ParseInt(q.Get("since_ms"), 10, 64)
+	if err != nil {
+		since = time.Now().Add(-24 * time.Hour).UnixMilli()
+	}
+	lines, err := s.store.Audit(r.Context(), store.Query{Plane: q.Get("plane"), SinceMs: since, Limit: maxReplay})
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	report := dryrun.Run(p, lines)
+	if len(lines) == maxReplay {
+		report.Unchecked = append(report.Unchecked, fmt.Sprintf("only the newest %d records were replayed", maxReplay))
+	}
+	reply(w, http.StatusOK, report)
 }
