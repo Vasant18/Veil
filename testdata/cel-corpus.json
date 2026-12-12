@@ -36,5 +36,8 @@
   {"rule": "tool != \"read\"", "tool": "read", "want": false},
   {"rule": "!(tool in [\"read\", \"list\"])", "tool": "write", "want": true},
   {"rule": "args.a + args.b == \"ab\"", "args": {"a": "a", "b": "b"}, "want": true},
-  {"rule": "[1, 2] + [3] == [1, 2, 3]", "want": true}
+  {"rule": "[1, 2] + [3] == [1, 2, 3]", "want": true},
+  {"rule": "tool == \"write_file\" && !args.path.startsWith(\"src/\")", "tool": "write_file", "args": {"path": "src/../../etc/passwd"}, "want": false},
+  {"rule": "tool == \"write_file\" && (!args.path.startsWith(\"src/\") || args.path.contains(\"..\"))", "tool": "write_file", "args": {"path": "src/../../etc/passwd"}, "want": true},
+  {"rule": "tool == \"write_file\" && (!args.path.startsWith(\"src/\") || args.path.contains(\"..\"))", "tool": "write_file", "args": {"path": "src/a.rs"}, "want": false}
 ]

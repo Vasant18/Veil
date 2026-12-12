@@ -22,7 +22,9 @@ name = "no deletes"
 when = 'tool.startsWith("delete")'
 action = "deny"
 
+# A prefix on a raw path is not containment: src/../../etc is "in" src/.
+# So a path with .. in it is refused outright.
 [[mcp.rules]]
-name = "writes stay in the repo"
-when = 'tool == "write_file" && !args.path.startsWith("src/")'
+name = "writes stay in src"
+when = 'tool == "write_file" && (!args.path.startsWith("src/") || args.path.contains(".."))'
 action = "deny"

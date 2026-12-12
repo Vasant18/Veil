@@ -3,7 +3,7 @@
 //! ```toml
 //! [[mcp.rules]]
 //! name = "writes stay in src"
-//! when = 'tool == "write_file" && !args.path.startsWith("src/")'
+//! when = 'tool == "write_file" && (!args.path.startsWith("src/") || args.path.contains(".."))'
 //! action = "deny"
 //! ```
 //!

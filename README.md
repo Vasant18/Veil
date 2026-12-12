@@ -213,8 +213,10 @@ default = "allow"         # when no rule matches
 
 [[mcp.rules]]
 name = "writes stay in the repo"
-when = 'tool == "write_file" && !args.path.startsWith("/Users/me/repo/")'
+when = 'tool == "write_file" && (!args.path.startsWith("/Users/me/repo/") || args.path.contains(".."))'
 action = "deny"           # deny, allow or log
+# A prefix on a raw path is not containment: /Users/me/repo/../.ssh starts
+# with it too, hence the "..".
 
 # An HTTP MCP server: point the agent at http://127.0.0.1:8787/mcp/github
 [[routes]]

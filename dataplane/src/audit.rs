@@ -158,15 +158,28 @@ pub struct McpRecord {
 /// The most of a call's arguments recorded, as JSON.
 const MAX_ARGS: usize = 4096;
 
-fn scrub_value(v: &mut serde_json::Value) {
+/// scrub_value redacts every finding in v, in document order with one
+/// scanner, so a private key split over several strings is still caught.
+/// Numbers are read as text: a card number can come as a JSON number.
+fn scrub_value(v: &mut serde_json::Value, scanner: &mut crate::detect::Scanner) {
+    use serde_json::Value;
     match v {
-        serde_json::Value::String(s) => *s = crate::detect::scrub(s),
-        serde_json::Value::Array(items) => items.iter_mut().for_each(scrub_value),
-        serde_json::Value::Object(map) => {
-            let old = std::mem::take(map);
-            for (k, mut x) in old {
-                scrub_value(&mut x);
-                map.insert(crate::detect::scrub(&k), x);
+        Value::String(s) => {
+            if let Some(clean) = scanner.next(s).0 {
+                *s = clean;
+            }
+        }
+        Value::Number(n) => {
+            if let Some(clean) = scanner.next(&n.to_string()).0 {
+                *v = Value::String(clean);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|x| scrub_value(x, scanner)),
+        Value::Object(map) => {
+            for (k, mut x) in std::mem::take(map) {
+                let k = scanner.next(&k).0.unwrap_or(k);
+                scrub_value(&mut x, scanner);
+                map.insert(k, x);
             }
         }
         _ => {}
@@ -212,7 +225,10 @@ impl McpRecord {
         self.pinned.iter_mut().for_each(clean);
         self.held_back.iter_mut().for_each(clean);
         if let Some(a) = self.args.as_mut() {
-            scrub_value(a);
+            scrub_value(
+                a,
+                &mut crate::detect::Scanner::new(crate::detect::Policy::ALL),
+            );
             if a.to_string().len() > MAX_ARGS {
                 *a = serde_json::json!({"_veil": format!("arguments over {MAX_ARGS} bytes are not recorded")});
             }
@@ -344,6 +360,18 @@ mod tests {
         r.scrub();
         let text = r.args.as_ref().unwrap().to_string();
         assert!(!text.contains(&key) && text.contains("src/a.rs"), "{text}");
+        // A key split over two strings, and a card number sent as a number.
+        let pem = [
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA",
+            "x7d2kq9Lw0aZ\n-----END RSA PRIVATE KEY-----",
+        ];
+        r.args = Some(serde_json::json!({"parts": pem, "card": 4111111111111111u64}));
+        r.scrub();
+        let text = r.args.as_ref().unwrap().to_string();
+        assert!(
+            !text.contains("x7d2kq9Lw0aZ") && !text.contains("4111111111111111"),
+            "{text}"
+        );
         r.args = Some(serde_json::json!({"content": "x".repeat(MAX_ARGS)}));
         r.scrub();
         assert!(
