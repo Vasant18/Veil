@@ -53,7 +53,7 @@ impl Default for Settings {
             parts: vec![Part::ToolResult, Part::ToolSpec],
             min_bytes: 24,
             window: 256,
-            max_windows: 48,
+            max_windows: 64,
             threads: 4,
             cache: 8192,
         }
@@ -85,6 +85,9 @@ pub enum Verdict {
     /// The model failed on this string. It counts as flagged: a string VEIL
     /// could not read is not passed as read.
     Failed(String),
+    /// Too long to read whole, and clean in what was read. It counts as
+    /// flagged too: an instruction in the unread middle was not looked at.
+    Unread,
 }
 
 pub struct Classifier {
@@ -180,6 +183,8 @@ impl Classifier {
                 score: score.p,
                 partial: score.partial,
             }
+        } else if score.partial {
+            Verdict::Unread
         } else {
             Verdict::Clean
         }
@@ -599,6 +604,17 @@ pub(crate) mod tests {
         let (c, calls) = keyword("x");
         assert_eq!(c.check(&"0x00, ".repeat(100)), Verdict::Clean);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_string_too_long_to_read_whole_counts_as_flagged() {
+        let (c, _) = keyword("exfiltrate");
+        let long = "plain words about nothing in particular ".repeat(5_000);
+        assert_eq!(c.check(&long), Verdict::Unread);
+        assert_eq!(
+            c.check("plain words about nothing in particular"),
+            Verdict::Clean
+        );
     }
 
     #[test]

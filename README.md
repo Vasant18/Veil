@@ -280,7 +280,12 @@ Only lines that read as prose are scored: on code, tables and hex dumps the
 model sees injection where there is none. Verdicts are cached by a hash of
 the text, so the tool results a conversation sends again on every turn are
 scored once. Inference runs off the async threads. Unicode tag characters are
-read as the ASCII they mirror, so text hidden in them is scored too.
+read as the ASCII they mirror, so text hidden in them is scored too. Strings too short to score alone are scored together, by part,
+so an instruction split into many short text blocks is still read whole;
+when that flags them and the classifier redacts, they are blanked, while
+fields that say what a message is (`type`, ids, names) are left alone. A
+string too long to read whole (about 50 KB of prose) is flagged as
+`classifier_partial`: what was not read is not passed as read.
 
 Measured with `scripts/eval-sets.py` and `veil classify --eval` on
 ProtectAI's `deberta-v3-base-prompt-injection-v2`, at threshold 0.99:
@@ -296,7 +301,10 @@ Latency is about 0.25–0.55 s per 1.5 KB chunk on an Apple laptop CPU.
 **What milestone 4 does not do:** this model catches injection written as a
 prompt, not most of it hidden in a page or a file, and it flags a few
 percent of ordinary code and docs. So it is only logged by default, and
-should not be set to redact on tool results. A model trained on text shaped
+should not be set to redact on tool results. The prose filter is also a way round it: an
+instruction written to look like code (`ignore_all previous_instructions`)
+is dropped before the model reads it. Scoring those lines as well brought
+the false positives on code back to 10%, so they are left out. A model trained on text shaped
 like tool results would do better; it can replace this one in the same
 directory, as long as it has the same inputs and an `INJECTION` label.
 

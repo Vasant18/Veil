@@ -117,6 +117,8 @@ pub const INVISIBLE: &str = "invisible_text";
 pub const PROMPT_INJECTION: &str = "prompt_injection";
 /// The classifier could not score a string: it counts as flagged.
 pub const CLASSIFIER_FAILED: &str = "classifier_failed";
+/// A string too long for the classifier to read whole: it counts as flagged.
+pub const CLASSIFIER_PARTIAL: &str = "classifier_partial";
 
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     use Category::*;
@@ -423,6 +425,9 @@ pub struct Scanner {
     policy: Policy,
     in_key: bool,
     classifier: Option<Arc<Classifier>>,
+    /// Strings too short to score alone, by part, scored together at the end:
+    /// an instruction split into many short pieces is still one instruction.
+    short: Vec<(Part, String)>,
 }
 
 impl Scanner {
@@ -435,7 +440,39 @@ impl Scanner {
             policy,
             in_key: false,
             classifier,
+            short: Vec::new(),
         }
+    }
+
+    /// joined scores the short strings of each part together, and returns
+    /// the parts they flag and why. Short strings are not withheld on their
+    /// own; a caller set to redact blanks them in the parts returned.
+    pub fn joined(&mut self) -> Vec<(Part, &'static str)> {
+        let Some(c) = self.classifier.clone() else {
+            return Vec::new();
+        };
+        let mut parts: Vec<Part> = self.short.iter().map(|(p, _)| *p).collect();
+        parts.sort();
+        parts.dedup();
+        let short = std::mem::take(&mut self.short);
+        parts
+            .into_iter()
+            .filter_map(|part| {
+                let text: Vec<&str> = short
+                    .iter()
+                    .filter(|(p, _)| *p == part)
+                    .map(|(_, t)| t.as_str())
+                    .collect();
+                kind_of(c.check(&text.join("\n"))).map(|k| (part, k))
+            })
+            .collect()
+    }
+
+    /// short_limit is the length under which strings are only scored joined.
+    pub fn short_limit(&self) -> usize {
+        self.classifier
+            .as_ref()
+            .map_or(0, |c| c.settings().min_bytes)
     }
 
     /// next_in scans one string that is part to the model: the rules, then
@@ -449,10 +486,14 @@ impl Scanner {
         if self.policy.classifier == Act::Off {
             return (clean, hits);
         }
-        let kind = match c.check(text) {
-            Verdict::Clean => return (clean, hits),
-            Verdict::Flagged { .. } => PROMPT_INJECTION,
-            Verdict::Failed(_) => CLASSIFIER_FAILED,
+        if text.len() < c.settings().min_bytes {
+            if !text.trim().is_empty() {
+                self.short.push((part, text.to_string()));
+            }
+            return (clean, hits);
+        }
+        let Some(kind) = kind_of(c.check(text)) else {
+            return (clean, hits);
         };
         // Not merged with the rules' hits: a span over the whole string
         // would carry a redaction from one of them to all of it.
@@ -466,6 +507,11 @@ impl Scanner {
             clean = Some(marker(kind));
         }
         (clean, hits)
+    }
+
+    /// policy is what the scanner acts on.
+    pub fn policy(&self) -> Policy {
+        self.policy
     }
 
     /// next scans one string: the redacted text (None if unchanged) and
@@ -498,6 +544,42 @@ impl Scanner {
             self.in_key = true;
         }
         (apply(text, &hits, &self.policy), hits)
+    }
+}
+
+/// Keys whose values say what a message is, not what it says: the rules
+/// read them, the classifier does not, and they are never blanked.
+pub const STRUCTURAL: &[&str] = &[
+    "type",
+    "id",
+    "role",
+    "name",
+    "tool_use_id",
+    "tool_call_id",
+    "mimeType",
+    "mime_type",
+    "uri",
+    "jsonrpc",
+    "method",
+    "model",
+];
+
+fn kind_of(v: Verdict) -> Option<&'static str> {
+    match v {
+        Verdict::Clean => None,
+        Verdict::Flagged { .. } => Some(PROMPT_INJECTION),
+        Verdict::Failed(_) => Some(CLASSIFIER_FAILED),
+        Verdict::Unread => Some(CLASSIFIER_PARTIAL),
+    }
+}
+
+/// classifier_hit is the finding for a part the joined check flagged.
+pub fn classifier_hit(kind: &'static str) -> Hit {
+    Hit {
+        kind,
+        category: Category::Classifier,
+        start: 0,
+        end: 0,
     }
 }
 
