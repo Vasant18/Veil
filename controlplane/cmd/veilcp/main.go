@@ -2,18 +2,25 @@
 // hands the active one to every data plane that asks, and collects their
 // audit lines.
 //
-//	VEILCP_ADMIN_TOKEN=... VEILCP_PLANE_TOKEN=... veilcp -db veilcp.db
+//	VEILCP_ADMIN_TOKEN=... veilcp -db veilcp.db -planes planes.txt
+//
+// planes.txt has one data plane a line, its name and its token:
+//
+//	laptop  3f9c...
+//	ci      77ab...
 package main
 
 import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,6 +34,7 @@ func main() {
 	cert := flag.String("tls-cert", "", "TLS certificate file; with -tls-key, serve HTTPS")
 	key := flag.String("tls-key", "", "TLS key file")
 	keep := flag.Duration("keep-audit", 30*24*time.Hour, "how long audit lines are kept")
+	planesFile := flag.String("planes", "planes.txt", "the data planes, one a line: name and token")
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("veilcp: ")
@@ -37,10 +45,15 @@ func main() {
 		log.Fatal(err)
 	}
 	defer st.Close()
-	srv, err := server.New(st, os.Getenv("VEILCP_ADMIN_TOKEN"), os.Getenv("VEILCP_PLANE_TOKEN"))
+	planes, err := readPlanes(*planesFile)
 	if err != nil {
-		log.Fatalf("%v (set VEILCP_ADMIN_TOKEN and VEILCP_PLANE_TOKEN)", err)
+		log.Fatal(err)
 	}
+	srv, err := server.New(st, os.Getenv("VEILCP_ADMIN_TOKEN"), planes)
+	if err != nil {
+		log.Fatalf("%v (the admin token is VEILCP_ADMIN_TOKEN)", err)
+	}
+	log.Printf("%d data planes in %s", len(planes), *planesFile)
 	tls := *cert != "" && *key != ""
 	if host, _, err := net.SplitHostPort(*listen); err == nil && !tls {
 		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
@@ -89,4 +102,35 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Print("stopped")
+}
+
+// readPlanes reads name-and-token lines; # starts a comment.
+func readPlanes(path string) (map[string]string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		log.Printf("warning: %s holds tokens and others can read it: chmod 600 %s", path, path)
+	}
+	text, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	planes := map[string]string{}
+	for i, line := range strings.Split(string(text), "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("%s:%d: want a name and a token", path, i+1)
+		}
+		if _, dup := planes[fields[0]]; dup {
+			return nil, fmt.Errorf("%s:%d: plane %s is listed twice", path, i+1, fields[0])
+		}
+		planes[fields[0]] = fields[1]
+	}
+	return planes, nil
 }

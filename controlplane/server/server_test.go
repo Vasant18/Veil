@@ -16,6 +16,7 @@ import (
 const (
 	adminToken = "admin-token-0123456789"
 	planeToken = "plane-token-0123456789"
+	ciToken    = "ci-plane-token-0123456"
 )
 
 func start(t *testing.T) *httptest.Server {
@@ -24,7 +25,7 @@ func start(t *testing.T) *httptest.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := New(st, adminToken, planeToken)
+	srv, err := New(st, adminToken, map[string]string{"laptop": planeToken, "ci": ciToken})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,11 +68,25 @@ func TestTokensKeepTheTwoCallersApart(t *testing.T) {
 	if code, _ := call(t, ts, adminToken+"x", "GET", "/v1/policies", ""); code != 401 {
 		t.Errorf("wrong token: %d", code)
 	}
-	if _, err := New(nil, adminToken, adminToken); err == nil {
-		t.Error("the same token for both callers was accepted")
+	if _, err := New(nil, adminToken, map[string]string{"a": adminToken}); err == nil {
+		t.Error("a plane with the admin token was accepted")
 	}
-	if _, err := New(nil, "short", planeToken); err == nil {
+	if _, err := New(nil, adminToken, map[string]string{"a": planeToken, "b": planeToken}); err == nil {
+		t.Error("two planes with one token were accepted")
+	}
+	if _, err := New(nil, "short", nil); err == nil {
 		t.Error("a short token was accepted")
+	}
+	// A plane is who its token says, whatever it claims.
+	if code, _ := call(t, ts, ciToken, "POST", "/v1/plane/status", `{"name":"laptop","version":9,"ok":true}`); code != 403 {
+		t.Errorf("ci reported as laptop: %d", code)
+	}
+	if code, _ := call(t, ts, ciToken, "POST", "/v1/plane/audit?name=laptop", `{"action":"forwarded"}`); code != 403 {
+		t.Errorf("ci sent audit as laptop: %d", code)
+	}
+	call(t, ts, ciToken, "POST", "/v1/plane/status", `{"version":2,"ok":true}`)
+	if _, body := call(t, ts, adminToken, "GET", "/v1/planes", ""); !strings.Contains(body, `"name":"ci","version":2`) || strings.Contains(body, "laptop") {
+		t.Errorf("planes: %s", body)
 	}
 }
 
@@ -108,9 +123,7 @@ func TestADataPlaneWaitsForTheNextPolicy(t *testing.T) {
 	if code, _ := call(t, ts, planeToken, "GET", "/v1/plane/policy?name=laptop&after=0&wait=0", ""); code != 304 {
 		t.Fatalf("before any policy: %d", code)
 	}
-	if code, _ := call(t, ts, planeToken, "GET", "/v1/plane/policy?name=bad%20name", ""); code != 400 {
-		t.Fatalf("bad name: %d", code)
-	}
+
 	got := make(chan string, 1)
 	go func() {
 		_, body := call(t, ts, planeToken, "GET", "/v1/plane/policy?name=laptop&after=0&wait=10", "")

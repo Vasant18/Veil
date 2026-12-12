@@ -4,12 +4,15 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 )
@@ -169,7 +172,15 @@ func (s *Store) Seen(ctx context.Context, name string) error {
 }
 
 // Report records which version a data plane runs, and whether it took it.
+// The error is a plane's own text, shown to admins later: control characters
+// are taken out so it cannot drive their terminal.
 func (s *Store) Report(ctx context.Context, p Plane) error {
+	p.Error = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, p.Error)
 	_, err := s.db.ExecContext(ctx, `INSERT INTO planes (name, version, ok, error, seen_ms) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (name) DO UPDATE SET version = excluded.version, ok = excluded.ok, error = excluded.error, seen_ms = excluded.seen_ms`,
 		p.Name, p.Version, p.OK, p.Error, now())
@@ -208,7 +219,6 @@ func (s *Store) AddAudit(ctx context.Context, plane string, lines [][]byte) (sto
 	defer stmt.Close()
 	for _, line := range lines {
 		var rec struct {
-			TsMs   int64  `json:"ts_ms"`
 			Kind   string `json:"kind"`
 			Action string `json:"action"`
 		}
@@ -219,10 +229,16 @@ func (s *Store) AddAudit(ctx context.Context, plane string, lines [][]byte) (sto
 		if rec.Kind == "" {
 			rec.Kind = "http"
 		}
-		if rec.TsMs == 0 {
-			rec.TsMs = now()
+		// Re-encoded compact: what is stored is what was parsed, with no
+		// stray bytes between its tokens.
+		var compact bytes.Buffer
+		if json.Compact(&compact, line) != nil {
+			skipped++
+			continue
 		}
-		if _, err := stmt.ExecContext(ctx, plane, rec.TsMs, rec.Kind, rec.Action, string(line)); err != nil {
+		// Kept and searched by when it arrived, not by when the plane says
+		// it happened: a plane's clock must not decide how long a line lives.
+		if _, err := stmt.ExecContext(ctx, plane, now(), rec.Kind, rec.Action, compact.String()); err != nil {
 			return 0, 0, err
 		}
 		stored++

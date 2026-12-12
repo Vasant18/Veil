@@ -67,23 +67,25 @@ func TestAuditIsStoredQueriedAndPruned(t *testing.T) {
 	if len(got) != 1 || string(got[0]) == "" {
 		t.Fatalf("mcp lines: %s", got)
 	}
-	got, _ = s.Audit(ctx, Query{Plane: "laptop", SinceMs: old - 1})
-	if len(got) != 2 {
+	// Lines live by when they arrived, whatever time they claim.
+	if n, _ := s.Prune(ctx, 24*time.Hour); n != 0 {
+		t.Fatalf("pruned %d lines that just arrived", n)
+	}
+	got, _ = s.Audit(ctx, Query{Plane: "laptop", SinceMs: time.Now().Add(-time.Minute).UnixMilli()})
+	if len(got) != 3 {
 		t.Fatalf("since: %d lines", len(got))
 	}
-	if n, _ := s.Prune(ctx, 24*time.Hour); n != 2 {
-		t.Fatalf("pruned %d", n)
-	}
+	_ = old
 }
 
 func TestPlanesReport(t *testing.T) {
 	ctx := context.Background()
 	s := open(t)
 	s.Seen(ctx, "a")
-	s.Report(ctx, Plane{Name: "b", Version: 3, OK: false, Error: "bad rule"})
+	s.Report(ctx, Plane{Name: "b", Version: 3, OK: false, Error: "bad\x1b[2J rule"})
 	s.Report(ctx, Plane{Name: "a", Version: 3, OK: true})
 	planes, _ := s.Planes(ctx)
-	if len(planes) != 2 || !planes[0].OK || planes[1].Error != "bad rule" {
+	if len(planes) != 2 || !planes[0].OK || planes[1].Error != "bad [2J rule" {
 		t.Fatalf("%+v", planes)
 	}
 }

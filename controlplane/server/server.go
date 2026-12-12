@@ -1,9 +1,11 @@
 // Package server is the control plane's HTTP API.
 //
-// Two tokens, two kinds of caller. veilctl holds the admin token: it stores
-// and activates policies, and reads planes and audit. Data planes hold the
-// plane token: they wait for the active policy, say whether they applied it,
-// and send their audit lines. A data plane's token cannot change policy.
+// Two kinds of caller. veilctl holds the admin token: it stores and
+// activates policies, and reads planes and audit. Each data plane holds its
+// own token: with it, it waits for the active policy, says whether it applied
+// it, and sends its audit lines. Which plane a request is from comes from its
+// token, never from what the request says, and no plane token can change
+// policy.
 package server
 
 import (
@@ -39,26 +41,46 @@ var planeName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 type Server struct {
 	store      *store.Store
 	adminToken []byte
-	planeToken []byte
+	creds      []planeCred
 
 	mu      sync.Mutex
 	changed chan struct{} // closed when the active policy changes
 }
 
-func New(s *store.Store, adminToken, planeToken string) (*Server, error) {
-	if len(adminToken) < 16 || len(planeToken) < 16 {
-		return nil, errors.New("the admin and plane tokens must be at least 16 characters")
+type planeCred struct {
+	name  string
+	token []byte
+}
+
+type ctxKey struct{}
+
+// New makes a server. planes maps each data plane's name to its token.
+func New(s *store.Store, adminToken string, planes map[string]string) (*Server, error) {
+	if len(adminToken) < 16 {
+		return nil, errors.New("the admin token must be at least 16 characters")
 	}
-	if adminToken == planeToken {
-		return nil, errors.New("the admin and plane tokens must differ: a data plane must not be able to change policy")
+	srv := &Server{store: s, adminToken: []byte(adminToken), changed: make(chan struct{})}
+	seen := map[string]string{adminToken: "the admin"}
+	for name, token := range planes {
+		if !planeName.MatchString(name) {
+			return nil, fmt.Errorf("plane %q: a name is 1 to 64 letters, digits, dots, dashes or underscores", name)
+		}
+		if len(token) < 16 {
+			return nil, fmt.Errorf("plane %s: its token must be at least 16 characters", name)
+		}
+		if other, dup := seen[token]; dup {
+			return nil, fmt.Errorf("plane %s has the same token as %s: each must have its own", name, other)
+		}
+		seen[token] = "plane " + name
+		srv.creds = append(srv.creds, planeCred{name, []byte(token)})
 	}
-	return &Server{store: s, adminToken: []byte(adminToken), planeToken: []byte(planeToken), changed: make(chan struct{})}, nil
+	return srv, nil
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	admin := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(s.adminToken, h)) }
-	plane := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(s.planeToken, h)) }
+	admin := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
+	plane := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.planeAuth(h)) }
 	admin("POST /v1/policies", s.addPolicy)
 	admin("GET /v1/policies", s.listPolicies)
 	admin("GET /v1/policies/{version}", s.getPolicy)
@@ -73,15 +95,46 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-func (s *Server) auth(token []byte, next http.Handler) http.Handler {
+func bearer(r *http.Request) []byte {
+	got, _ := bytes.CutPrefix([]byte(r.Header.Get("Authorization")), []byte("Bearer "))
+	return got
+}
+
+func (s *Server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got, ok := bytes.CutPrefix([]byte(r.Header.Get("Authorization")), []byte("Bearer "))
-		if !ok || subtle.ConstantTimeCompare(got, token) != 1 {
+		if subtle.ConstantTimeCompare(bearer(r), s.adminToken) != 1 {
 			fail(w, http.StatusUnauthorized, "missing or wrong token")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// planeAuth finds which plane the token is, comparing against every token
+// so the time taken says nothing about which one nearly matched.
+func (s *Server) planeAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, name := bearer(r), ""
+		for _, p := range s.creds {
+			if subtle.ConstantTimeCompare(got, p.token) == 1 {
+				name = p.name
+			}
+		}
+		if name == "" {
+			fail(w, http.StatusUnauthorized, "missing or wrong token")
+			return
+		}
+		// A request may say which plane it is; it must say the truth.
+		if claimed := r.URL.Query().Get("name"); claimed != "" && claimed != name {
+			fail(w, http.StatusForbidden, fmt.Sprintf("this token is plane %s, not %s", name, claimed))
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, name)))
+	})
+}
+
+func plane(r *http.Request) string {
+	return r.Context().Value(ctxKey{}).(string)
 }
 
 func fail(w http.ResponseWriter, status int, msg string) {
@@ -223,28 +276,17 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func name(w http.ResponseWriter, raw string) (string, bool) {
-	if !planeName.MatchString(raw) {
-		fail(w, http.StatusBadRequest, "a plane name is 1 to 64 letters, digits, dots, dashes or underscores")
-		return "", false
-	}
-	return raw, true
-}
-
 // planePolicy answers with the active policy once its version differs from
 // ?after, waiting up to ?wait seconds for that. 304 means no change.
 func (s *Server) planePolicy(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	plane, ok := name(w, q.Get("name"))
-	if !ok {
-		return
-	}
+	name := plane(r)
 	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
 	wait := maxWait
 	if secs, err := strconv.Atoi(q.Get("wait")); err == nil && secs >= 0 && time.Duration(secs)*time.Second < wait {
 		wait = time.Duration(secs) * time.Second
 	}
-	if err := s.store.Seen(r.Context(), plane); err != nil {
+	if err := s.store.Seen(r.Context(), name); err != nil {
 		storeError(w, err)
 		return
 	}
@@ -280,9 +322,11 @@ func (s *Server) planeStatus(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "not a status: "+err.Error())
 		return
 	}
-	if _, ok := name(w, p.Name); !ok {
+	if p.Name != "" && p.Name != plane(r) {
+		fail(w, http.StatusForbidden, fmt.Sprintf("this token is plane %s, not %s", plane(r), p.Name))
 		return
 	}
+	p.Name = plane(r)
 	if len(p.Error) > 4096 {
 		p.Error = p.Error[:4096]
 	}
@@ -295,10 +339,6 @@ func (s *Server) planeStatus(w http.ResponseWriter, r *http.Request) {
 
 // planeAudit stores a batch of audit lines, one JSON object per line.
 func (s *Server) planeAudit(w http.ResponseWriter, r *http.Request) {
-	plane, ok := name(w, r.URL.Query().Get("name"))
-	if !ok {
-		return
-	}
 	sc := bufio.NewScanner(http.MaxBytesReader(w, r.Body, maxAudit))
 	sc.Buffer(make([]byte, 64<<10), maxLine)
 	var lines [][]byte
@@ -311,7 +351,7 @@ func (s *Server) planeAudit(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("the batch could not be read (at most %d MiB, lines at most %d MiB): %v", maxAudit>>20, maxLine>>20, err))
 		return
 	}
-	stored, skipped, err := s.store.AddAudit(r.Context(), plane, lines)
+	stored, skipped, err := s.store.AddAudit(r.Context(), plane(r), lines)
 	if err != nil {
 		storeError(w, err)
 		return
