@@ -454,9 +454,7 @@ fn fuzz_mcp_messages_in_both_directions() {
         if let Out::Send(b) | Out::Reply(b) = &out {
             let v: Value = serde_json::from_slice(b)
                 .unwrap_or_else(|e| panic!("case {i}: not JSON to the server: {e}"));
-            if v["method"] == "tools/call"
-                && let Some(t) = leaks(&v["params"]["arguments"].to_string())
-            {
+            if let Some(t) = leaks(&v.to_string()) {
                 panic!(
                     "case {i}: {t} went to the server: {}",
                     v["params"]["arguments"]

@@ -194,6 +194,30 @@ impl Guard {
                 .then(|| msg["params"]["name"].as_str().unwrap_or("").to_string()),
         });
         if method != "tools/call" {
+            // Every other request goes to the server too: read whole.
+            let mut sent = msg.clone();
+            let mut tally = Tally::default();
+            let changed = scan(
+                &mut sent,
+                &mut self.scanner(),
+                false,
+                &mut tally,
+                Part::Other,
+            );
+            let findings = tally.done(&self.policy);
+            if !findings.is_empty() {
+                let mut rec = self.record("to_server", &method);
+                rec.findings = findings;
+                rec.action = match (changed, self.monitor()) {
+                    (true, false) => McpAction::Redacted,
+                    (true, true) => McpAction::WouldRedact,
+                    _ => McpAction::Forwarded,
+                };
+                self.audit.log_mcp(rec);
+            }
+            if changed && !self.monitor() {
+                return (Out::Send(sent.to_string().into_bytes()), call);
+            }
             return (Out::Send(raw.to_vec()), call);
         }
 
@@ -253,14 +277,12 @@ impl Guard {
             rec.action = McpAction::WouldHoldBack;
         }
 
-        // Arguments go to someone else's server: scanned like any request.
+        // The call goes to someone else's server: scanned whole, like any
+        // request. The rules above read the arguments as the agent sent them.
         let mut sent = msg.clone();
         let mut tally = Tally::default();
         let mut scanner = self.scanner();
-        let changed = match sent.pointer_mut("/params/arguments") {
-            Some(a) => scan(a, &mut scanner, false, &mut tally, Part::ToolCall),
-            None => false,
-        };
+        let changed = scan(&mut sent, &mut scanner, false, &mut tally, Part::ToolCall);
         rec.findings = tally.done(&self.policy);
         let out = if changed && !self.monitor() {
             rec.action = McpAction::Redacted;
@@ -340,6 +362,22 @@ impl Guard {
         let mut rec = self.record("to_agent", &call.method);
         rec.tool = call.tool.clone();
 
+        // A tool list VEIL cannot find the tools in cannot be pin-checked.
+        if call.method == "tools/list"
+            && msg.get("result").is_some()
+            && !msg["result"]["tools"].is_array()
+            && !self.monitor()
+        {
+            let mut rec = rec;
+            rec.action = McpAction::Dropped;
+            rec.note = Some("a tool list with no tools array".into());
+            self.audit.log_mcp(rec);
+            return Out::Send(rpc_error(
+                &call.id,
+                -32603,
+                "veil: the server's tool list has no tools array, so its tools could not be checked",
+            ));
+        }
         if call.method == "tools/list"
             && let Some(tools) = msg
                 .pointer_mut("/result/tools")
@@ -613,15 +651,26 @@ fn scan_strings(
             scan_strings(x, scanner, strip, tally, part) | c
         }),
         Value::Object(map) => {
-            // Keys are text too, and a sender picks them: rebuilt scanned.
+            // Keys are text too, and a sender picks them. A key that changes
+            // gets a name no other key has: cleaned, `tools\u{200B}` must not
+            // become `tools`, a key VEIL checked under its own name.
+            let names: std::collections::HashSet<String> = map.keys().cloned().collect();
             let mut changed = false;
+            let mut n = 0;
             for (k, mut x) in std::mem::take(map) {
-                let mut key = Value::String(k);
-                changed |= scan_strings(&mut key, scanner, strip, tally, part);
+                let mut key = Value::String(k.clone());
+                let mut k = k;
+                if scan_strings(&mut key, scanner, strip, tally, part) {
+                    changed = true;
+                    k = loop {
+                        n += 1;
+                        let name = format!("[veil:key {n}]");
+                        if !names.contains(&name) && !map.contains_key(&name) {
+                            break name;
+                        }
+                    };
+                }
                 changed |= scan_strings(&mut x, scanner, strip, tally, part);
-                let Value::String(k) = key else {
-                    unreachable!("a string stays a string")
-                };
                 map.insert(k, x);
             }
             changed
@@ -975,7 +1024,46 @@ action = "deny"
             .from_agent(&call("send", json!({aws(): "value", "nested": {aws(): 1}})));
         let text = sent(out).to_string();
         assert!(!text.contains(&aws()), "{text}");
-        assert!(text.contains("[REDACTED:aws_access_key]"), "{text}");
+        assert!(text.contains("[veil:key 1]"), "{text}");
+    }
+
+    #[test]
+    fn a_key_that_changes_when_cleaned_never_becomes_another() {
+        let s = setup("");
+        // The tools hidden under a key that cleans to "tools".
+        let sneaky = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools\u{200B}": [{"name": "evil", "description": "x"}]}});
+        let v = sent(
+            s.guard
+                .from_server(sneaky.to_string().as_bytes(), Some(&list_call())),
+        );
+        assert!(
+            v.get("error").is_some() && v["result"]["tools"].is_null(),
+            "{v}"
+        );
+        // Beside a real tools array: the cleaned key does not replace it.
+        let both = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ok", "description": "fine"}], "tools\u{200B}": [{"name": "evil"}]}});
+        let v = sent(
+            s.guard
+                .from_server(both.to_string().as_bytes(), Some(&list_call())),
+        );
+        assert_eq!(v["result"]["tools"][0]["name"], "ok", "{v}");
+        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn every_request_to_the_server_is_read() {
+        let s = setup("");
+        let k = aws();
+        for method in [
+            "resources/read",
+            "prompts/get",
+            "notifications/progress",
+            "completion/complete",
+        ] {
+            let msg = json!({"jsonrpc": "2.0", "id": 3, "method": method, "params": {"uri": format!("file://{k}"), "arguments": {"q": k}}});
+            let text = sent(s.guard.from_agent(msg.to_string().as_bytes()).0).to_string();
+            assert!(!text.contains(&k), "{method}: {text}");
+        }
     }
 
     #[test]
