@@ -17,10 +17,14 @@ use std::time::Duration;
 
 use clap::Parser;
 use clap::Subcommand;
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use veil::audit::Audit;
+
+use tokio::sync::{mpsc, oneshot};
 use veil::classify::Classifier;
 use veil::config::{Config, Mode};
+use veil::control::{self, ControlClient};
 use veil::mcp::Guard;
 use veil::pins::Pins;
 use veil::proxy::{self, Proxy};
@@ -115,7 +119,7 @@ async fn main() -> ExitCode {
         cfg.mode = Mode::Monitor;
     }
     match args.cmd {
-        Some(Cmd::Mcp { cmd }) => return mcp(cmd, cfg).await,
+        Some(Cmd::Mcp { cmd }) => return mcp(cmd, cfg, &text, args.monitor).await,
         Some(Cmd::Classify {
             model,
             eval,
@@ -143,15 +147,34 @@ async fn main() -> ExitCode {
     for r in &cfg.routes {
         eprintln!("veil:   {} → {} ({:?})", r.prefix, r.upstream, r.format);
     }
+    if let Some(c) = &cfg.control {
+        eprintln!(
+            "veil: policy from {} as {}{}{}",
+            c.url,
+            c.name.as_deref().unwrap_or("this plane's token"),
+            if c.audit {
+                ", audit sent there too"
+            } else {
+                ""
+            },
+            if c.require {
+                ", serving nothing until the first policy"
+            } else {
+                ""
+            }
+        );
+    }
     if args.check {
         return ExitCode::SUCCESS;
     }
 
-    let listener = match TcpListener::bind(cfg.listen).await {
-        Ok(l) => l,
-        Err(e) => return fail(format!("listen on {}: {e}", cfg.listen)),
+    let control = match connect(&cfg) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
     };
-    let (audit, writer) = match Audit::start(&cfg.audit) {
+    let (ship_tx, ship_rx) = mpsc::channel(10_000);
+    let ships = control.as_ref().is_some_and(|(c, _)| c.audit);
+    let (audit, writer) = match Audit::start_with(&cfg.audit, ships.then_some(ship_tx)) {
         Ok(a) => a,
         Err(e) => return fail(format!("audit log {}: {e}", cfg.audit)),
     };
@@ -159,21 +182,90 @@ async fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
+    let listen = cfg.listen;
     let proxy = Proxy::with_classifier(cfg, audit, classifier);
+    let mut shipper = None;
+    let mut follower = None;
+    if let Some((c, client)) = control {
+        if c.audit {
+            shipper = Some(tokio::spawn(control::ship(client.clone(), ship_rx)));
+        }
+        let (first_tx, first_rx) = oneshot::channel();
+        let p = proxy.clone();
+        follower = Some(tokio::spawn(control::follow(
+            client,
+            text.clone(),
+            args.monitor,
+            move |cfg| p.apply(cfg),
+            Some(first_tx),
+        )));
+        if !first_policy(&c, first_rx).await {
+            return fail("stopped before the first policy came".into());
+        }
+    }
+
+    let listener = match TcpListener::bind(listen).await {
+        Ok(l) => l,
+        Err(e) => return fail(format!("listen on {listen}: {e}")),
+    };
     proxy::serve(listener, proxy, shutdown()).await;
-    // Every Audit handle is gone once the connections are: the writer
-    // drains the queue and ends.
+    // The follower holds the proxy, and the proxy the audit log: with it
+    // gone, every Audit handle is, and the writer drains the queue and ends.
+    if let Some(f) = follower {
+        f.abort();
+    }
     if tokio::time::timeout(Duration::from_secs(5), writer)
         .await
         .is_err()
     {
         eprintln!("veil: the audit log did not finish writing in 5s");
     }
+    if let Some(s) = shipper
+        && tokio::time::timeout(Duration::from_secs(5), s)
+            .await
+            .is_err()
+    {
+        eprintln!("veil: the audit log did not finish reaching the control plane in 5s");
+    }
     eprintln!("veil: stopped");
     ExitCode::SUCCESS
 }
 
-async fn mcp(cmd: McpCmd, cfg: Config) -> ExitCode {
+type Connected = Option<(veil::config::Control, Arc<ControlClient>)>;
+
+/// connect sets up the control plane client, if the config names one.
+fn connect(cfg: &Config) -> Result<Connected, String> {
+    match &cfg.control {
+        None => Ok(None),
+        Some(c) => Ok(Some((c.clone(), Arc::new(ControlClient::new(c)?)))),
+    }
+}
+
+/// first_policy waits for the control plane's first policy: until it comes
+/// when the config requires one, a few seconds otherwise, after which the
+/// local config serves until it does. false means a shutdown came first.
+async fn first_policy(c: &veil::config::Control, first: oneshot::Receiver<()>) -> bool {
+    if c.require {
+        eprintln!("veil: waiting for the first policy from {}", c.url);
+        tokio::select! {
+            r = first => r.is_ok(),
+            () = shutdown() => false,
+        }
+    } else {
+        if tokio::time::timeout(Duration::from_secs(3), first)
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "veil: no policy from {} yet: serving on the local config until one comes",
+                c.url
+            );
+        }
+        true
+    }
+}
+
+async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
     let pins = Pins::new(cfg.mcp.pins.clone());
     match cmd {
         McpCmd::Wrap { name, command } => {
@@ -183,7 +275,13 @@ async fn mcp(cmd: McpCmd, cfg: Config) -> ExitCode {
             } else {
                 cfg.audit.as_str()
             };
-            let (audit, writer) = match Audit::start(dest) {
+            let control = match connect(&cfg) {
+                Ok(c) => c,
+                Err(e) => return fail(e),
+            };
+            let (ship_tx, ship_rx) = mpsc::channel(10_000);
+            let ships = control.as_ref().is_some_and(|(c, _)| c.audit);
+            let (audit, writer) = match Audit::start_with(dest, ships.then_some(ship_tx)) {
                 Ok(a) => a,
                 Err(e) => return fail(format!("audit log {dest}: {e}")),
             };
@@ -191,12 +289,60 @@ async fn mcp(cmd: McpCmd, cfg: Config) -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return fail(e),
             };
-            let guard = Guard::new(&name, "stdio", cfg.mcp, cfg.detect, cfg.mode, audit)
-                .with_classifier(classifier);
+            let guard = |cfg: Config, classifier: Option<Arc<Classifier>>, audit: Audit| {
+                Arc::new(
+                    Guard::new(&name, "stdio", cfg.mcp, cfg.detect, cfg.mode, audit)
+                        .with_classifier(classifier),
+                )
+            };
+            let current: veil::mcp_wrap::Current = Arc::new(std::sync::RwLock::new(guard(
+                cfg.clone(),
+                classifier.clone(),
+                audit.clone(),
+            )));
+            let mut shipper = None;
+            let mut follower = None;
+            if let Some((c, client)) = control {
+                if c.audit {
+                    shipper = Some(tokio::spawn(control::ship(client.clone(), ship_rx)));
+                }
+                let (first_tx, first_rx) = oneshot::channel();
+                let (cur, name) = (current.clone(), name.clone());
+                let apply = move |cfg: Config| {
+                    let c = classifier
+                        .as_ref()
+                        .map(|c| c.with_settings(cfg.classifier.clone()));
+                    let g =
+                        Guard::new(&name, "stdio", cfg.mcp, cfg.detect, cfg.mode, audit.clone())
+                            .with_classifier(c);
+                    *cur.write().unwrap() = Arc::new(g);
+                };
+                follower = Some(tokio::spawn(control::follow(
+                    client,
+                    text.to_string(),
+                    monitor,
+                    apply,
+                    Some(first_tx),
+                )));
+                if !first_policy(&c, first_rx).await {
+                    return fail("stopped before the first policy came".into());
+                }
+            } else {
+                // The guard holds its own; this one would keep the writer waiting.
+                drop(audit);
+            }
             let status =
-                veil::mcp_wrap::wrap(guard, tokio::io::stdin(), tokio::io::stdout(), &command)
+                veil::mcp_wrap::wrap(current, tokio::io::stdin(), tokio::io::stdout(), &command)
                     .await;
+            // The follower holds an Audit handle; the writer ends once it is gone.
+            if let Some(f) = follower {
+                f.abort();
+                let _ = f.await;
+            }
             let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+            if let Some(s) = shipper {
+                let _ = tokio::time::timeout(Duration::from_secs(3), s).await;
+            }
             // stdin's reader is a blocking thread the runtime would wait on.
             std::process::exit(match status {
                 Ok(s) => s.code().unwrap_or(1),

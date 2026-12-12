@@ -188,7 +188,8 @@ struct Shard {
 }
 
 pub struct Limiter {
-    limits: Limits,
+    /// Swapped when a new policy comes; a key's state carries over.
+    limits: std::sync::RwLock<Limits>,
     shards: Vec<Mutex<Shard>>,
 }
 
@@ -245,7 +246,7 @@ enum Entry<'a> {
 impl Limiter {
     pub fn new(limits: Limits) -> Arc<Self> {
         Arc::new(Limiter {
-            limits,
+            limits: std::sync::RwLock::new(limits),
             shards: (0..SHARDS)
                 .map(|_| {
                     Mutex::new(Shard {
@@ -280,7 +281,7 @@ impl Limiter {
                 return f(Entry::Full);
             }
         }
-        let burst = self.limits.requests_per_minute.unwrap_or(0) as f64;
+        let burst = self.limits().requests_per_minute.unwrap_or(0) as f64;
         let s = shard.keys.entry(key.to_string()).or_insert(State {
             bucket: burst,
             refilled: now,
@@ -293,9 +294,18 @@ impl Limiter {
         f(Entry::Found(s))
     }
 
+    pub fn limits(&self) -> Limits {
+        *self.limits.read().unwrap()
+    }
+
+    /// set_limits takes new limits. What each key has used still counts.
+    pub fn set_limits(&self, l: Limits) {
+        *self.limits.write().unwrap() = l;
+    }
+
     /// check counts one request against key's request rate.
     pub fn check(&self, key: &str, now: Instant) -> Verdict {
-        let Some(rpm) = self.limits.requests_per_minute else {
+        let Some(rpm) = self.limits().requests_per_minute else {
             return Verdict::Allow;
         };
         self.with(key, now, |e| {
@@ -325,10 +335,10 @@ impl Limiter {
         tokens: u64,
         now: Instant,
     ) -> Result<Option<Reservation>, Verdict> {
-        if !self.limits.any() {
+        let l = self.limits();
+        if !l.any() {
             return Ok(None);
         }
-        let l = self.limits;
         self.with(key, now, |e| {
             let Entry::Found(s) = e else { return Err(full()) };
             for (limit, window, len, name) in [(l.tokens_per_minute, &mut s.minute, MINUTE, "minute"), (l.tokens_per_day, &mut s.day, DAY, "day")] {

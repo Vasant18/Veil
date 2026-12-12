@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -39,20 +39,68 @@ const FAILED: &str = "VEIL failed while checking this request";
 pub const DRAIN: Duration = Duration::from_secs(30);
 
 type Body = BoxBody<Bytes, hyper::Error>;
-type Upstream = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+pub(crate) type Upstream = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+/// upstream_client is the HTTP client VEIL uses for everything it calls.
+pub(crate) fn upstream_client() -> Upstream {
+    let mut http = HttpConnector::new();
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(Duration::from_secs(10)));
+    let tls = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(http);
+    Client::builder(TokioExecutor::new()).build(tls)
+}
 
 /// A proxy names itself in Via on what it forwards (RFC 9110).
 const VIA: HeaderValue = HeaderValue::from_static("1.1 veil");
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-veil-request-id");
 
 pub struct Proxy {
-    cfg: Config,
+    /// What a request is checked against. A new policy replaces it whole;
+    /// a request in flight keeps the one it started with.
+    live: RwLock<Arc<Live>>,
     client: Upstream,
     audit: Audit,
     limiter: Arc<Limiter>,
+    /// The classifier as loaded, which each policy's settings retune.
+    classifier: Option<Arc<Classifier>>,
+}
+
+struct Live {
+    cfg: Config,
     /// The guard of each MCP route, by prefix.
     mcp: HashMap<String, Arc<Guard>>,
     classifier: Option<Arc<Classifier>>,
+}
+
+impl Live {
+    fn new(cfg: Config, audit: &Audit, classifier: Option<Arc<Classifier>>) -> Live {
+        let mcp = cfg
+            .routes
+            .iter()
+            .filter(|r| r.format == RouteFormat::Mcp)
+            .map(|r| {
+                let g = Guard::new(
+                    &r.name,
+                    "http",
+                    cfg.mcp.clone(),
+                    cfg.detect,
+                    cfg.mode,
+                    audit.clone(),
+                )
+                .with_classifier(classifier.clone());
+                (r.prefix.clone(), Arc::new(g))
+            })
+            .collect();
+        Live {
+            cfg,
+            mcp,
+            classifier,
+        }
+    }
 }
 
 /// Fail is a request VEIL answers itself.
@@ -85,44 +133,36 @@ impl Proxy {
         audit: Audit,
         classifier: Option<Arc<Classifier>>,
     ) -> Arc<Proxy> {
-        let mut http = HttpConnector::new();
-        http.enforce_http(false);
-        http.set_connect_timeout(Some(Duration::from_secs(10)));
-        let tls = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(http);
-        let mcp = cfg
-            .routes
-            .iter()
-            .filter(|r| r.format == RouteFormat::Mcp)
-            .map(|r| {
-                let g = Guard::new(
-                    &r.name,
-                    "http",
-                    cfg.mcp.clone(),
-                    cfg.detect,
-                    cfg.mode,
-                    audit.clone(),
-                )
-                .with_classifier(classifier.clone());
-                (r.prefix.clone(), Arc::new(g))
-            })
-            .collect();
         Arc::new(Proxy {
             limiter: Limiter::new(cfg.limits),
-            mcp,
+            live: RwLock::new(Arc::new(Live::new(cfg, &audit, classifier.clone()))),
             classifier,
-            cfg,
-            client: Client::builder(TokioExecutor::new()).build(tls),
+            client: upstream_client(),
             audit,
         })
     }
 
+    /// apply puts a new config in force for every request from now on: a
+    /// policy from the control plane, laid over the local config. What each
+    /// key has used still counts against the new limits.
+    pub fn apply(&self, cfg: Config) {
+        let classifier = self
+            .classifier
+            .as_ref()
+            .map(|c| c.with_settings(cfg.classifier.clone()));
+        self.limiter.set_limits(cfg.limits);
+        let live = Arc::new(Live::new(cfg, &self.audit, classifier));
+        *self.live.write().unwrap() = live;
+    }
+
+    fn live(&self) -> Arc<Live> {
+        self.live.read().unwrap().clone()
+    }
+
     async fn handle(&self, req: Request<Incoming>) -> Response<Body> {
-        if let Some((route, path)) = self.cfg.route(req.uri().path())
-            && let Some(guard) = self.mcp.get(&route.prefix)
+        let live = self.live();
+        if let Some((route, path)) = live.cfg.route(req.uri().path())
+            && let Some(guard) = live.mcp.get(&route.prefix)
         {
             return self.handle_mcp(req, route, &path, guard.clone()).await;
         }
@@ -135,7 +175,7 @@ impl Proxy {
             method: req.method().to_string(),
             // Never the query string: keys are sometimes passed in it.
             path: req.uri().path().to_string(),
-            mode: self.cfg.mode,
+            mode: live.cfg.mode,
             key: "none".into(),
             action: Action::Forwarded,
             model: None,
@@ -150,7 +190,7 @@ impl Proxy {
             audit_dropped: 0,
         };
         let id = HeaderValue::from_str(&rec.id).expect("a uuid is a valid header value");
-        match self.forward(req, &mut rec, start).await {
+        match self.forward(&live, req, &mut rec, start).await {
             Ok(mut resp) => {
                 resp.headers_mut().insert(REQUEST_ID, id);
                 resp
@@ -195,19 +235,20 @@ impl Proxy {
 
     async fn forward(
         &self,
+        live: &Live,
         req: Request<Incoming>,
         rec: &mut Record,
         start: Instant,
     ) -> Result<Response<Body>, Fail> {
         let (mut parts, body) = req.into_parts();
-        let (route, path) = self
+        let (route, path) = live
             .cfg
             .route(parts.uri.path())
             .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no route for this path"))?;
         let format = route.format_for(&path);
         rec.route = Some(route.prefix.clone());
         rec.format = format;
-        let monitor = self.cfg.mode == Mode::Monitor;
+        let monitor = live.cfg.mode == Mode::Monitor;
         let mut would_refuse = None;
         let mut would_limit = None;
 
@@ -269,7 +310,7 @@ impl Proxy {
             // nor lose its audit record: a panic is a refusal. The classifier
             // can take a while, so this is off the async threads.
             let (body, ct) = (raw.clone(), content_type.map(str::to_string));
-            let (policy, classifier) = (self.cfg.detect, self.classifier.clone());
+            let (policy, classifier) = (live.cfg.detect, live.classifier.clone());
             tokio::task::spawn_blocking(move || {
                 inspect::inspect_with(format, &body, ct.as_deref(), &policy, classifier.as_ref())
             })
@@ -334,8 +375,8 @@ impl Proxy {
         // included, and any call that sends a body must name one: what cannot
         // be told apart (a file upload, a form) is refused, not let through.
         let (models, max_tokens) = named;
-        if !self.cfg.allow_models.is_empty() {
-            let refused = match models.iter().find(|m| !self.cfg.model_allowed(m)) {
+        if !live.cfg.allow_models.is_empty() {
+            let refused = match models.iter().find(|m| !live.cfg.model_allowed(m)) {
                 Some(m) => Some(format!("model {m} is not on this VEIL's allow list")),
                 None if models.is_empty()
                     && matches!(
@@ -408,7 +449,7 @@ impl Proxy {
         rec.status = Some(resp.status().as_u16());
 
         let (mut rparts, rbody) = resp.into_parts();
-        let policy = self.cfg.detect;
+        let policy = live.cfg.detect;
         let redacts =
             [policy.secrets, policy.pii, policy.entropy, policy.injection].contains(&Act::Redact);
         let encoded = rparts
@@ -439,7 +480,7 @@ impl Proxy {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let watcher = Watcher::new(format, Some(&content_type), self.cfg.detect);
+        let watcher = Watcher::new(format, Some(&content_type), live.cfg.detect);
         strip_hop_by_hop(&mut rparts.headers);
         rparts.headers.append(header::VIA, VIA);
         let audit = self.audit.clone();

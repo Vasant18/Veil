@@ -91,7 +91,7 @@ pub enum Verdict {
 }
 
 pub struct Classifier {
-    model: Box<dyn Model>,
+    model: Arc<dyn Model>,
     settings: Settings,
     cache: Mutex<Cache>,
 }
@@ -106,6 +106,10 @@ impl std::fmt::Debug for Classifier {
 
 impl Classifier {
     pub fn new(model: Box<dyn Model>, settings: Settings) -> Arc<Classifier> {
+        Classifier::shared(Arc::from(model), settings)
+    }
+
+    fn shared(model: Arc<dyn Model>, settings: Settings) -> Arc<Classifier> {
         let cache = Mutex::new(Cache::new(settings.cache));
         Arc::new(Classifier {
             model,
@@ -129,6 +133,15 @@ impl Classifier {
             "[classifier] model = {:?} is set, but this veil was built without the classifier: build it with --features ml",
             dir
         ))
+    }
+
+    /// with_settings is this classifier, same model, read the way new
+    /// settings say: a policy can change the threshold without the model
+    /// being loaded again. The model and its file stay as loaded.
+    pub fn with_settings(&self, mut s: Settings) -> Arc<Classifier> {
+        s.model = self.settings.model.clone();
+        s.threads = self.settings.threads;
+        Classifier::shared(self.model.clone(), s)
     }
 
     pub fn settings(&self) -> &Settings {

@@ -7,6 +7,7 @@ pub mod answer;
 pub mod audit;
 pub mod classify;
 pub mod config;
+pub mod control;
 pub mod detect;
 pub mod holdback;
 pub mod inspect;

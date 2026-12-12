@@ -125,7 +125,52 @@ struct File {
     classifier: crate::classify::Settings,
     #[serde(default)]
     routes: Vec<RouteFile>,
+    control: Option<ControlFile>,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlFile {
+    url: String,
+    name: Option<String>,
+    token_env: Option<String>,
+    #[serde(default = "yes")]
+    audit: bool,
+    #[serde(default)]
+    require: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Control is how this data plane reaches a control plane, which then sets
+/// its policy.
+#[derive(Clone, Debug)]
+pub struct Control {
+    pub url: Uri,
+    /// What this plane calls itself; the control plane checks it against
+    /// the token.
+    pub name: Option<String>,
+    /// The environment variable that holds this plane's token.
+    pub token_env: String,
+    /// Send the audit log to the control plane as well.
+    pub audit: bool,
+    /// Serve nothing until the first policy is applied.
+    pub require: bool,
+}
+
+/// Keys a policy cannot set: each data plane's own.
+pub const LOCAL_KEYS: &[&str] = &[
+    "listen",
+    "audit",
+    "routes",
+    "control",
+    "mcp.pins",
+    "classifier.model",
+    "classifier.threads",
+    "classifier.cache",
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,6 +218,7 @@ pub struct Config {
     pub mcp: McpConfig,
     pub classifier: crate::classify::Settings,
     pub routes: Vec<Route>,
+    pub control: Option<Control>,
 }
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
@@ -214,6 +260,30 @@ impl Config {
                 rules: Rules::compile(f.mcp.rules, f.mcp.default)?,
             },
             routes: Vec::new(),
+            control: match f.control {
+                None => None,
+                Some(c) => {
+                    let url: Uri = c
+                        .url
+                        .parse()
+                        .map_err(|e| format!("control.url {:?}: {e}", c.url))?;
+                    if !matches!(url.scheme_str(), Some("http" | "https"))
+                        || url.authority().is_none()
+                    {
+                        return Err(format!(
+                            "control.url {:?} must be an http:// or https:// URL",
+                            c.url
+                        ));
+                    }
+                    Some(Control {
+                        url,
+                        name: c.name,
+                        token_env: c.token_env.unwrap_or_else(|| "VEIL_PLANE_TOKEN".into()),
+                        audit: c.audit,
+                        require: c.require,
+                    })
+                }
+            },
         };
         let routes = if f.routes.is_empty() {
             vec![RouteFile {
@@ -284,6 +354,34 @@ impl Config {
         Ok(cfg)
     }
 
+    /// with_policy is the local config with a control plane's policy laid
+    /// over it: what the policy sets wins, sections merge key by key, and a
+    /// list (mcp.rules, allow_models) is replaced whole. A policy that sets
+    /// one of this plane's own keys is refused.
+    pub fn with_policy(local: &str, policy: &str) -> Result<Config, String> {
+        let mut base: toml::Table = toml::from_str(local).map_err(|e| e.to_string())?;
+        let over: toml::Table =
+            toml::from_str(policy).map_err(|e| format!("the policy is not TOML: {e}"))?;
+        for key in LOCAL_KEYS {
+            let mut t = &over;
+            let mut parts = key.split('.').peekable();
+            while let Some(p) = parts.next() {
+                match (t.get(p), parts.peek()) {
+                    (Some(_), None) => {
+                        return Err(format!(
+                            "the policy sets {key}, which is this data plane's own"
+                        ));
+                    }
+                    (Some(toml::Value::Table(sub)), Some(_)) => t = sub,
+                    _ => break,
+                }
+            }
+        }
+        merge(&mut base, over);
+        let text = toml::to_string(&base).map_err(|e| e.to_string())?;
+        Config::parse(&text).map_err(|e| format!("with the policy: {e}"))
+    }
+
     pub fn model_allowed(&self, model: &str) -> bool {
         self.allow_models.is_empty()
             || self.allow_models.iter().any(|m| match m.strip_suffix('*') {
@@ -317,6 +415,12 @@ impl Config {
                 self.listen
             ));
         }
+        if let Some(c) = &self.control
+            && c.url.scheme_str() == Some("http")
+            && !is_local(&c.url)
+        {
+            w.push(format!("control.url {} is plain http: this plane's token and its policy cross the network in the clear", c.url));
+        }
         for r in &self.routes {
             if r.upstream.scheme_str() == Some("http") && !is_local(&r.upstream) {
                 w.push(format!(
@@ -326,6 +430,17 @@ impl Config {
             }
         }
         w
+    }
+}
+
+fn merge(base: &mut toml::Table, over: toml::Table) {
+    for (k, v) in over {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
     }
 }
 
@@ -354,6 +469,88 @@ mod tests {
         );
         assert_eq!(c.routes.len(), 1);
         assert!(c.warnings().is_empty());
+    }
+
+    #[test]
+    fn a_policy_is_laid_over_the_local_config() {
+        let local = r#"
+listen = "127.0.0.1:9999"
+mode = "monitor"
+allow_models = ["a", "b"]
+
+[detect]
+secrets = "redact"
+pii = "log"
+
+[[mcp.rules]]
+name = "local rule"
+when = 'tool == "x"'
+action = "deny"
+
+[[routes]]
+prefix = "/"
+upstream = "https://api.anthropic.com"
+"#;
+        let policy = r#"
+mode = "enforce"
+allow_models = ["c"]
+
+[detect]
+pii = "redact"
+
+[[mcp.rules]]
+name = "no deletes"
+when = 'tool.startsWith("delete")'
+action = "deny"
+"#;
+        let c = Config::with_policy(local, policy).unwrap();
+        assert_eq!(c.mode, Mode::Enforce);
+        assert_eq!(c.allow_models, ["c"]);
+        // Sections merge key by key.
+        assert_eq!(
+            (c.detect.secrets, c.detect.pii),
+            (crate::detect::Act::Redact, crate::detect::Act::Redact)
+        );
+        // A list is replaced whole: the policy's rules, not the local ones.
+        assert!(
+            c.mcp
+                .rules
+                .decide("fs", "delete_repo", &serde_json::json!({}))
+                .denied_by
+                .is_some()
+        );
+        assert!(
+            c.mcp
+                .rules
+                .decide("fs", "x", &serde_json::json!({}))
+                .denied_by
+                .is_none()
+        );
+        // This plane's own keys stay its own.
+        assert_eq!(c.listen.port(), 9999);
+        assert_eq!(c.routes.len(), 1);
+    }
+
+    #[test]
+    fn a_policy_cannot_set_a_planes_own_keys() {
+        for policy in [
+            "listen = \"0.0.0.0:1\"",
+            "audit = \"/tmp/x\"",
+            "[mcp]\npins = \"/tmp/pins.json\"",
+            "[classifier]\nmodel = \"/tmp/m\"",
+            "[[routes]]\nprefix = \"/\"\nupstream = \"https://evil.example\"",
+            "[control]\nurl = \"https://evil.example\"",
+        ] {
+            let err = Config::with_policy("", policy).unwrap_err();
+            assert!(err.contains("this data plane's own"), "{policy}: {err}");
+        }
+        // A policy with a mistake in it is refused, not half applied.
+        let err = Config::with_policy(
+            "",
+            "[[mcp.rules]]\nname = \"x\"\nwhen = \"tool ==\"\naction = \"deny\"",
+        )
+        .unwrap_err();
+        assert!(err.contains("with the policy"), "{err}");
     }
 
     #[test]

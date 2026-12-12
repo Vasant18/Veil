@@ -211,6 +211,16 @@ impl Audit {
     /// and returns the handle and the writer task, which ends once every
     /// Audit is dropped and the queue is written out.
     pub fn start(dest: &str) -> std::io::Result<(Audit, JoinHandle<()>)> {
+        Audit::start_with(dest, None)
+    }
+
+    /// start_with is start, with every line also handed to ship, as written:
+    /// for the control plane. A full ship queue drops the line there, never
+    /// here.
+    pub fn start_with(
+        dest: &str,
+        ship: Option<mpsc::Sender<Vec<u8>>>,
+    ) -> std::io::Result<(Audit, JoinHandle<()>)> {
         let out: Box<dyn Write + Send> = if dest == "-" {
             Box::new(std::io::stdout())
         } else if dest == "stderr" {
@@ -225,7 +235,7 @@ impl Audit {
             )
         };
         let (tx, rx) = mpsc::channel(QUEUE);
-        let task = tokio::task::spawn_blocking(move || write_all(rx, out));
+        let task = tokio::task::spawn_blocking(move || write_all(rx, out, ship));
         Ok((
             Audit {
                 tx,
@@ -257,7 +267,11 @@ impl Audit {
     }
 }
 
-fn write_all(mut rx: mpsc::Receiver<Line>, out: Box<dyn Write + Send>) {
+fn write_all(
+    mut rx: mpsc::Receiver<Line>,
+    out: Box<dyn Write + Send>,
+    ship: Option<mpsc::Sender<Vec<u8>>>,
+) {
     let mut out = std::io::BufWriter::new(out);
     while let Some(r) = rx.blocking_recv() {
         let mut batch = vec![r];
@@ -265,8 +279,13 @@ fn write_all(mut rx: mpsc::Receiver<Line>, out: Box<dyn Write + Send>) {
             batch.push(more);
         }
         for r in batch {
-            if serde_json::to_writer(&mut out, &r).is_ok() {
-                let _ = out.write_all(b"\n");
+            let Ok(line) = serde_json::to_vec(&r) else {
+                continue;
+            };
+            let _ = out.write_all(&line);
+            let _ = out.write_all(b"\n");
+            if let Some(ship) = &ship {
+                let _ = ship.try_send(line);
             }
         }
         // Written out whenever the queue runs dry, so the log is current.

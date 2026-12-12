@@ -140,6 +140,9 @@ async fn fake_api(replies: Vec<Reply>) -> Api {
 
 struct Veil {
     url: String,
+    proxy: std::sync::Arc<veil::proxy::Proxy>,
+    /// The config file's text, as a policy is laid over.
+    text: String,
     audit: PathBuf,
     stop: Option<oneshot::Sender<()>>,
     done: tokio::task::JoinHandle<()>,
@@ -196,11 +199,13 @@ async fn veil(config: &str) -> Veil {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let proxy = veil::proxy::Proxy::new(cfg, log);
     let (stop, stopped) = oneshot::channel::<()>();
-    let done = tokio::spawn(veil::proxy::serve(listener, proxy, async move {
+    let done = tokio::spawn(veil::proxy::serve(listener, proxy.clone(), async move {
         let _ = stopped.await;
     }));
     Veil {
         url,
+        proxy,
+        text,
         audit,
         stop: Some(stop),
         done,
@@ -1106,4 +1111,26 @@ async fn an_mcp_error_page_goes_on_checked_and_a_plain_200_does_not() {
     // Also one that comes as JSON-RPC.
     let (status, _) = send(mcp_post(&url, rpc(4, "tools/list", serde_json::json!({})))).await;
     assert_eq!(status, 502);
+}
+
+#[tokio::test]
+async fn a_policy_takes_effect_without_a_restart() {
+    let api = fake_api(vec![Reply::Json(ANSWER.into()), Reply::Json(ANSWER.into())]).await;
+    let v = veil(&route("/", &api.url, "anthropic")).await;
+    let url = format!("{}/v1/messages", v.url);
+    let body =
+        r#"{"model":"claude-opus-5","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#;
+    assert_eq!(
+        client().request(post(&url, body)).await.unwrap().status(),
+        200
+    );
+    let cfg = veil::config::Config::with_policy(&v.text, "allow_models = [\"claude-haiku-*\"]\n")
+        .unwrap();
+    v.proxy.apply(cfg);
+    // The same request, the same connection pool, now refused.
+    assert_eq!(
+        client().request(post(&url, body)).await.unwrap().status(),
+        403
+    );
+    assert_eq!(api.seen.lock().unwrap().len(), 1);
 }

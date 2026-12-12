@@ -94,10 +94,18 @@ fn rpc_error(id: &Value, message: &str) -> Vec<u8> {
         .into_bytes()
 }
 
+/// Current is the guard in force, which a new policy replaces. Each message
+/// is checked by the guard in force when it arrives.
+pub type Current = Arc<std::sync::RwLock<Arc<Guard>>>;
+
+fn current(c: &Current) -> Arc<Guard> {
+    c.read().unwrap().clone()
+}
+
 /// wrap runs command as a stdio MCP server, with the agent on agent_in and
 /// agent_out, until one side is done. It returns the server's exit status.
 pub async fn wrap<R, W>(
-    guard: Guard,
+    guard: Current,
     agent_in: R,
     agent_out: W,
     command: &[String],
@@ -120,7 +128,6 @@ where
     let mut server_in = child.stdin.take().expect("piped stdin");
     let server_out = child.stdout.take().expect("piped stdout");
 
-    let guard = Arc::new(guard);
     let pending: Arc<Mutex<HashMap<String, Call>>> = Arc::default();
 
     // One writer to the agent: answers from the server and VEIL's own
@@ -163,7 +170,7 @@ where
                 {
                     pending.lock().unwrap().remove(&key(id));
                 }
-                let (g, raw) = (guard.clone(), buf.clone());
+                let (g, raw) = (current(&guard), buf.clone());
                 let Ok((out, call)) = tokio::task::spawn_blocking(move || g.from_agent(&raw)).await
                 else {
                     break;
@@ -230,7 +237,7 @@ where
                     }
                     _ => None,
                 };
-                let (g, raw) = (guard.clone(), buf.clone());
+                let (g, raw) = (current(&guard), buf.clone());
                 let Ok(out) =
                     tokio::task::spawn_blocking(move || g.from_server(&raw, call.as_ref())).await
                 else {
