@@ -547,8 +547,9 @@ impl Scanner {
     }
 }
 
-/// Keys whose values say what a message is, not what it says: the rules
-/// read them, the classifier does not, and they are never blanked.
+/// Keys whose values say what a message is, not what it says. Everything is
+/// read, these included, since a sender picks its own keys; but they are
+/// never blanked, so a redaction leaves the message well formed.
 pub const STRUCTURAL: &[&str] = &[
     "type",
     "id",

@@ -364,12 +364,7 @@ impl Walk {
             }
             return changed;
         }
-        let structural = matches!(self.path.last(), Some(Seg::Key(k)) if detect::STRUCTURAL.contains(&k.as_str()));
-        let (clean, hits) = if structural {
-            self.scanner.next(s)
-        } else {
-            self.scanner.next_in(s, part)
-        };
+        let (clean, hits) = self.scanner.next_in(s, part);
         self.tally.add(part, &hits);
         match clean {
             Some(clean) => {
