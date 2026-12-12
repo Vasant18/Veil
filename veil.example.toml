@@ -2,6 +2,7 @@
 
 listen = "127.0.0.1:8787"   # localhost only: requests carry the agents' API keys
 mode = "monitor"            # start here: forward unchanged, log what enforce would do
+fail = "closed"             # or "open": let through what VEIL cannot check, logged as unchecked
 audit = "veil-audit.jsonl"  # "-" for stdout
 
 # allow_models = ["claude-opus-5", "claude-sonnet-*"]   # any model if unset

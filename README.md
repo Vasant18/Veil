@@ -386,13 +386,76 @@ not a secret store. A dry run replays what the audit records, not the
 bodies: limits, pins and new detector settings are not replayed, and it
 says so.
 
+## Hardening
+
+**Fuzzing.** Every parser that reads hostile input is fuzzed with seeded,
+structure-aware inputs on stable Rust (`dataplane/src/fuzz.rs`): request
+bodies, streamed answers in both formats cut at random places, the holdback,
+the detectors on any Unicode, MCP messages both ways and MCP event streams.
+Each checks an invariant, not only that nothing panics; above all, that once
+VEIL has redacted, no planted secret is left in what it sends. The control
+plane uses Go's own coverage-guided fuzzing on the policy parser, CEL rules,
+audit ingest and the dry run.
+
+```sh
+VEIL_FUZZ_ITERS=20000 VEIL_FUZZ_SEED=3 cargo test --release -p veil fuzz
+(cd controlplane && go test -run '^$' -fuzz FuzzParse -fuzztime 60s ./policy)
+```
+
+Eight seeds of 20,000 cases per target found, and these are fixed: object
+keys in MCP messages were not scanned (a key could be a secret); fields of an
+MCP message beside its params or result were not scanned; JSON that is no
+JSON-RPC message went to the agent; and a key that changed when cleaned
+could take the name of one VEIL had checked (`tools\u{200B}` becoming
+`tools` after the pins were checked). The Go fuzzers ran 5.6 million inputs
+without a failure. Coverage-guided fuzzing of the Rust side (cargo-fuzz)
+needs a nightly toolchain, and is not set up.
+
+**Failing open or closed.** `fail = "closed"` (the default) refuses what VEIL
+cannot check; `fail = "open"` lets it through, logged as `unchecked`. What
+counts: a request body VEIL cannot read (compressed, or not the JSON it
+should be), a detector or the classifier failing, a pins file it cannot use,
+an answer that comes compressed anyway. What does not: limits, the model
+allowlist, MCP rules, size caps, and a string too long for the classifier to
+read whole, which is a length the sender chose. Those hold either way:
+`open` cannot be a switch an attacker throws.
+
+**Reloading.** `kill -HUP` makes VEIL read its config file again and apply it
+without a restart, under the control plane's policy if one is in force. A
+file that does not parse changes nothing. Changes to `listen`, `audit`,
+`[control]` and the classifier's model are named in a warning: they take
+effect on a restart.
+
+**What VEIL adds.** `cargo run --release -p veil --example load` sends the
+same requests to a fake model API direct and through the `veil` binary, in
+enforce mode, the load generator, the fake API and VEIL all on one Apple M2
+(8 cores). One request at a time, so the time is VEIL's own:
+
+| Request | Direct p50 | Through VEIL p50, p99 | Added p50, p99 |
+|---|---|---|---|
+| 1 KB, JSON answer | 0.05 ms | 0.13 ms, 0.16 ms | **0.08 ms**, 0.0 ms |
+| 200 KB conversation with tool results and a key, JSON answer | 0.20 ms | 2.50 ms, 3.33 ms | **2.3 ms**, 3.1 ms |
+| The same, streamed answer of 200 events | 0.39 ms | 6.37 ms, 10.29 ms | **6.0 ms**, 9.6 ms |
+
+The 2.3 ms is reading and redacting the 200 KB request (2.2 ms of it on its
+own): VEIL reads every request whole, every turn, so it grows with the
+conversation. A streamed answer adds about 20 µs an event here, where the fake
+API sends 200 events at once; a model sends a token every 10 to 20 ms, against
+which that is nothing, and what a real stream feels is the holdback of about
+64 characters. With 16 requests at a time the three rows add 0.2, 6.5 and
+18.7 ms at p50 (3.4, 31 and 63 ms at p99), and VEIL handles 25,000, 1,900 and
+675 requests a second: the machine is saturated by then, client and fake API
+included, so those are numbers for throughput, not latency.
+
 ## Tests
 
 ```sh
 cargo test                                    # all offline: a fake model API on a local port, a fake MCP server in Python
 cargo clippy --all-targets -- -D warnings
 (cd controlplane && go vet ./... && go test ./...)
-scripts/e2e-control.sh                        # the real binaries together, offline
+scripts/e2e-control.sh                        # the real binaries together, offline: control plane, dry run, reload
+VEIL_FUZZ_ITERS=20000 cargo test --release -p veil fuzz
+cargo build --release -p veil && cargo run --release -p veil --example load
 ```
 
 ## Roadmap
@@ -405,5 +468,5 @@ scripts/e2e-control.sh                        # the real binaries together, offl
 | 3 | **MCP firewall** (done): `veil mcp wrap -- <server>` and HTTP routes; tool pinning against rug pulls, CEL rules on tool calls, tool arguments, results and descriptions scanned, hidden text stripped | Rust |
 | 4 | **ML detection** (done, off the shelf): an in-process prompt-injection classifier on tool results and tool descriptions, behind `--features ml`, measured; a model trained for tool results is left for later | Rust |
 | 5 | **Control plane** (done): versioned policies pushed live over HTTP, rollback, per-plane tokens, audit ingest and search, `veilctl`, dry-run against recorded traffic, one CEL corpus both planes agree on | Go |
-| 6 | **Hardening and numbers**: hot reload, fail-open or fail-closed, fuzzed parsers, p50/p99 overhead under load | both |
+| 6 | **Hardening and numbers** (done): parsers fuzzed in both languages, `fail = "open"` or closed, reload on SIGHUP, the latency VEIL adds measured | both |
 | 7 | **Attack it**: detection and false-positive rates against injection datasets, with WAYNE's eval harness | both |

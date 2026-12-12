@@ -397,7 +397,12 @@ impl Tally {
                 category,
                 part,
                 count,
-                act: policy.act(category),
+                // Let through unchecked: logged, whatever the category's act.
+                act: if kind == detect::CLASSIFIER_UNCHECKED {
+                    Act::Log
+                } else {
+                    policy.act(category)
+                },
             })
             .collect();
         out.sort_by(|a, b| (a.part, a.category, a.kind).cmp(&(b.part, b.category, b.kind)));
@@ -515,6 +520,22 @@ mod tests {
         .unwrap();
         // Through, and noted as such.
         assert_eq!(found(&i), [("classifier_unchecked", Part::ToolResult, 1)]);
+        let strict = Policy {
+            injection: Act::Redact,
+            classifier: Act::Redact,
+            ..Policy::default()
+        };
+        let i = inspect_with(
+            Some(Format::Openai),
+            body.as_bytes(),
+            None,
+            &strict,
+            Some(&c),
+            true,
+        )
+        .unwrap();
+        // The record says what happened: logged, not redacted.
+        assert_eq!(i.findings[0].act, Act::Log);
         let withhold = Policy {
             classifier: Act::Redact,
             ..Policy::default()
