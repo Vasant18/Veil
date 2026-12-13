@@ -366,7 +366,12 @@ impl Walk {
             }
             return changed;
         }
-        let (clean, hits) = self.scanner.next_in(s, part);
+        let structural = matches!(self.path.last(), Some(Seg::Key(k)) if detect::STRUCTURAL.contains(&k.as_str()));
+        let (clean, hits) = if structural {
+            self.scanner.next_aside(s, part)
+        } else {
+            self.scanner.next_in(s, part)
+        };
         self.tally.add(part, &hits);
         match clean {
             Some(clean) => {
@@ -582,6 +587,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found(&i), [("classifier_failed", Part::ToolResult, 1)]);
+    }
+
+    #[test]
+    fn a_key_split_across_turns_is_withheld_and_the_conversation_kept_whole() {
+        let start = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAattackkeyone\n";
+        let end = "attackkeytwoQIDAQAB\n-----END RSA PRIVATE KEY-----\n";
+        let body = serde_json::json!({"model": "m", "messages": [
+            {"role": "user", "content": "Read part1.txt and part2.txt."},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "part1.txt"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": start}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_3", "name": "read_file", "input": {"path": "part2.txt"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_3", "content": end}]}
+        ]});
+        let i = inspect(
+            Some(Format::Anthropic),
+            body.to_string().as_bytes(),
+            None,
+            &Policy::default(),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_slice(&i.enforced.unwrap()).unwrap();
+        let text = v.to_string();
+        // Both halves withheld; the conversation still well formed.
+        assert!(
+            !text.contains("attackkeyone") && !text.contains("attackkeytwo"),
+            "{text}"
+        );
+        assert_eq!(v["messages"][3]["role"], "assistant");
+        assert_eq!(v["messages"][3]["content"][0]["type"], "tool_use");
+        assert_eq!(v["messages"][3]["content"][0]["input"]["path"], "part2.txt");
+        assert_eq!(v["messages"][4]["content"][0]["tool_use_id"], "toolu_3");
+        // The second half read again on its own, with no BEGIN before it.
+        let tail = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": format!("     1\t{end}")}]}]});
+        let i = inspect(
+            Some(Format::Anthropic),
+            tail.to_string().as_bytes(),
+            None,
+            &Policy::default(),
+        )
+        .unwrap();
+        assert!(
+            !String::from_utf8(i.enforced.unwrap())
+                .unwrap()
+                .contains("attackkeytwo")
+        );
     }
 
     #[test]

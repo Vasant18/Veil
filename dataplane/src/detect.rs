@@ -426,6 +426,9 @@ pub fn key_end(text: &str) -> Option<usize> {
 pub struct Scanner {
     policy: Policy,
     in_key: bool,
+    /// Where the key being read began: it goes on only in that part, so a
+    /// tool call between two halves of a file read is not taken for key.
+    key_part: Option<Part>,
     classifier: Option<Arc<Classifier>>,
     /// Strings too short to score alone, by part, scored together at the end:
     /// an instruction split into many short pieces is still one instruction.
@@ -444,6 +447,7 @@ impl Scanner {
         Scanner {
             policy,
             in_key: false,
+            key_part: None,
             classifier,
             short: Vec::new(),
             fail_open: false,
@@ -490,7 +494,11 @@ impl Scanner {
     /// the classifier if it reads that part. A flagged string set to redact
     /// is withheld whole.
     pub fn next_in(&mut self, text: &str, part: Part) -> (Option<String>, Vec<Hit>) {
+        if self.in_key && self.key_part.is_some_and(|p| p != part) {
+            return self.next_aside(text, part);
+        }
         let (mut clean, mut hits) = self.next(text);
+        self.key_part = self.in_key.then(|| self.key_part.unwrap_or(part));
         let Some(c) = self.classifier.as_ref().filter(|c| c.reads(part)) else {
             return (clean, hits);
         };
@@ -520,6 +528,16 @@ impl Scanner {
         (clean, hits)
     }
 
+    /// next_aside scans a string that says what a message is (a type, a
+    /// role, an id) rather than what it says: on its own, so a key still
+    /// being read neither swallows it nor ends in it.
+    pub fn next_aside(&mut self, text: &str, part: Part) -> (Option<String>, Vec<Hit>) {
+        let (in_key, key_part) = (std::mem::take(&mut self.in_key), self.key_part.take());
+        let out = self.next_in(text, part);
+        (self.in_key, self.key_part) = (in_key, key_part);
+        out
+    }
+
     /// policy is what the scanner acts on.
     pub fn policy(&self) -> Policy {
         self.policy
@@ -530,6 +548,22 @@ impl Scanner {
     pub fn next(&mut self, text: &str) -> (Option<String>, Vec<Hit>) {
         let mut hits = Vec::new();
         let mut from = 0;
+        // The end of a key with no BEGIN before it: what comes before the
+        // END line is the key's last part, read on its own (a file read
+        // from the middle).
+        if !self.in_key
+            && self.policy.secrets != Act::Off
+            && let Some(end) = PEM_END.find(text)
+            && PEM_BEGIN.find(&text[..end.start()]).is_none()
+        {
+            hits.push(Hit {
+                kind: PRIVATE_KEY,
+                category: Category::Secret,
+                start: 0,
+                end: end.end(),
+            });
+            from = end.end();
+        }
         if self.in_key {
             match key_end(text) {
                 Some(end) => {

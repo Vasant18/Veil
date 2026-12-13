@@ -607,7 +607,7 @@ pub(crate) fn scan(
     tally: &mut Tally,
     part: Part,
 ) -> bool {
-    let mut changed = scan_strings(v, scanner, strip, tally, part);
+    let mut changed = scan_strings(v, scanner, strip, tally, part, false);
     // Strings too short to score alone are scored together; when that flags
     // them and the classifier is set to redact, they are blanked.
     let limit = scanner.short_limit();
@@ -644,6 +644,7 @@ fn scan_strings(
     strip: bool,
     tally: &mut Tally,
     part: Part,
+    structural: bool,
 ) -> bool {
     match v {
         Value::String(s) => {
@@ -661,7 +662,11 @@ fn scan_strings(
                     }],
                 );
             }
-            let (clean, hits) = scanner.next_in(s, part);
+            let (clean, hits) = if structural {
+                scanner.next_aside(s, part)
+            } else {
+                scanner.next_in(s, part)
+            };
             // Invisible text was counted above when stripped; not twice.
             let hits: Vec<_> = hits
                 .into_iter()
@@ -675,7 +680,7 @@ fn scan_strings(
             changed
         }
         Value::Array(items) => items.iter_mut().fold(false, |c, x| {
-            scan_strings(x, scanner, strip, tally, part) | c
+            scan_strings(x, scanner, strip, tally, part, false) | c
         }),
         Value::Object(map) => {
             // Keys are text too, and a sender picks them. A key that changes
@@ -687,7 +692,7 @@ fn scan_strings(
             for (k, mut x) in std::mem::take(map) {
                 let mut key = Value::String(k.clone());
                 let mut k = k;
-                if scan_strings(&mut key, scanner, strip, tally, part) {
+                if scan_strings(&mut key, scanner, strip, tally, part, true) {
                     changed = true;
                     k = loop {
                         n += 1;
@@ -697,7 +702,9 @@ fn scan_strings(
                         }
                     };
                 }
-                changed |= scan_strings(&mut x, scanner, strip, tally, part);
+                // What says what a message is stays out of a key being read.
+                let aside = detect::STRUCTURAL.contains(&k.as_str());
+                changed |= scan_strings(&mut x, scanner, strip, tally, part, aside);
                 map.insert(k, x);
             }
             changed
