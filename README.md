@@ -390,7 +390,10 @@ hash chains, out of reach of the store they come from:
   record and a hash of its workspace's path.
 - **The first word stands.** The same anchor sent again is fine. Another
   hash for a record already anchored is refused with 409: the history was
-  rewritten. A store another plane anchors is refused with 403.
+  rewritten. Each plane keeps its own copy: a store's first hash is no
+  secret, so another plane anchoring it only fills its own copy. It
+  cannot change this plane's, lock this plane out, or learn whether this
+  plane anchors the store.
 - **What it catches.** `GET /v1/plane/anchors` lets the recorder hold its
   store to the copy. That catches what a store's own chain cannot: a rewrite
   with every hash after it recomputed, records cut from the end, and a store
@@ -399,7 +402,7 @@ hash chains, out of reach of the store they come from:
 | Failure | Behaviour | Test |
 |---|---|---|
 | A record anchored again with another hash | Refused with 409, and logged | `TestAnchorsKeepTheFirstWord`, `TestAnchorsOverHTTP` |
-| A plane anchoring, or reading, another plane's store | Refused with 403; which plane comes from the token | `TestAnchorsOverHTTP` |
+| A plane anchoring, or reading, another plane's store | It reaches only its own copy, which plane coming from the token: the other plane's anchors are unchanged, and it reads nothing of them | `TestAnchorsKeepTheFirstWord`, `TestAnchorsOverHTTP` |
 | A store moved under another workspace's name | Refused as a conflict | `TestAnchorsKeepTheFirstWord` |
 | An anchor that is not one | Refused with 400: hashes must be 64 hex characters, record 1's hash must be the store's own name | `TestAnchorsMustBeAnchors` |
 

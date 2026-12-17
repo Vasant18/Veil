@@ -210,11 +210,14 @@ func TestAnchorsOverHTTP(t *testing.T) {
 	if code, _ := call(t, ts, planeToken, "POST", "/v1/plane/anchor", body(2, strings.Repeat("c", 64))); code != http.StatusConflict {
 		t.Fatalf("a rewrite: %d", code)
 	}
-	if code, _ := call(t, ts, ciToken, "POST", "/v1/plane/anchor", body(3, strings.Repeat("c", 64))); code != http.StatusForbidden {
-		t.Fatalf("another plane: %d", code)
+	// Another plane gets a copy of its own: it neither changes this one,
+	// nor learns whether anyone else anchors the record.
+	if code, out := call(t, ts, ciToken, "GET", "/v1/plane/anchors?record="+rec, ""); code != http.StatusOK || strings.TrimSpace(out) != "null" {
+		t.Fatalf("another plane reading: %d %s", code, out)
 	}
-	if code, _ := call(t, ts, ciToken, "GET", "/v1/plane/anchors?record="+rec, ""); code != http.StatusForbidden {
-		t.Fatalf("another plane reading: %d", code)
+	call(t, ts, ciToken, "POST", "/v1/plane/anchor", body(1, rec))
+	if code, msg := call(t, ts, ciToken, "POST", "/v1/plane/anchor", body(2, strings.Repeat("c", 64))); code != http.StatusCreated {
+		t.Fatalf("another plane's own copy: %d %s", code, msg)
 	}
 	if code, _ := call(t, ts, "", "POST", "/v1/plane/anchor", body(3, strings.Repeat("c", 64))); code != http.StatusUnauthorized {
 		t.Fatalf("no token: %d", code)
@@ -225,8 +228,10 @@ func TestAnchorsOverHTTP(t *testing.T) {
 	if code != http.StatusOK || len(as) != 2 {
 		t.Fatalf("%d %s", code, out)
 	}
-	if code, _ := call(t, ts, adminToken, "GET", "/v1/anchors?record="+rec, ""); code != http.StatusOK {
-		t.Fatalf("admin: %d", code)
+	code, out = call(t, ts, adminToken, "GET", "/v1/anchors?record="+rec, "")
+	json.Unmarshal([]byte(out), &as)
+	if code != http.StatusOK || len(as) != 4 {
+		t.Fatalf("admin: %d %s", code, out)
 	}
 	code, out = call(t, ts, planeToken, "GET", "/v1/plane/anchors?workspace=f00d", "")
 	var hs []store.Anchor

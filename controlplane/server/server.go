@@ -160,9 +160,6 @@ func storeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrConflict):
 		fail(w, http.StatusConflict, err.Error())
 		return
-	case errors.Is(err, store.ErrNotYours):
-		fail(w, http.StatusForbidden, err.Error())
-		return
 	case errors.Is(err, store.ErrInvalid):
 		fail(w, http.StatusBadRequest, err.Error())
 		return
@@ -396,8 +393,8 @@ func (s *Server) addAnchor(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(status)
 }
 
-// planeAnchors lists a record's anchors, for the plane that anchors it;
-// with ?workspace= instead, every history the plane anchors under that
+// planeAnchors lists the anchors the asking plane keeps of a record; with
+// ?workspace= instead, every history the plane anchors under that
 // name. (?name= says which plane is asking.)
 func (s *Server) planeAnchors(w http.ResponseWriter, r *http.Request) {
 	if name := r.URL.Query().Get("workspace"); name != "" {
@@ -409,21 +406,17 @@ func (s *Server) planeAnchors(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusOK, hs)
 		return
 	}
-	as, err := s.store.Anchors(r.Context(), r.URL.Query().Get("record"))
+	as, err := s.store.Anchors(r.Context(), plane(r), r.URL.Query().Get("record"))
 	if err != nil {
 		storeError(w, err)
-		return
-	}
-	if len(as) > 0 && as[0].Plane != plane(r) {
-		fail(w, http.StatusForbidden, "another plane anchors this record")
 		return
 	}
 	reply(w, http.StatusOK, as)
 }
 
-// anchors lists a record's anchors, for the admin.
+// anchors lists every plane's anchors of a record, for the admin.
 func (s *Server) anchors(w http.ResponseWriter, r *http.Request) {
-	as, err := s.store.Anchors(r.Context(), r.URL.Query().Get("record"))
+	as, err := s.store.Anchors(r.Context(), "", r.URL.Query().Get("record"))
 	if err != nil {
 		storeError(w, err)
 		return

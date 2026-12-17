@@ -26,17 +26,23 @@ func TestAnchorsKeepTheFirstWord(t *testing.T) {
 	if _, err := s.AddAnchor(ctx, "laptop", Anchor{Record: rec, Seq: 2, Head: hash("d"), Name: "f00d"}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("a rewrite: %v", err)
 	}
-	// Another plane cannot add to it, or rewrite it.
-	if _, err := s.AddAnchor(ctx, "ci", Anchor{Record: rec, Seq: 6, Head: hash("e"), Name: "f00d"}); !errors.Is(err, ErrNotYours) {
-		t.Fatalf("another plane: %v", err)
+	// Another plane anchoring the same record, a rewritten history and
+	// all, keeps its own copy and leaves this one as it was.
+	for _, a := range []Anchor{{rec, 1, rec, "beef", "", 0}, {rec, 2, hash("d"), "beef", "", 0}, {rec, 5, hash("e"), "beef", "", 0}} {
+		if _, err := s.AddAnchor(ctx, "ci", a); err != nil {
+			t.Fatalf("another plane's own copy: %v", err)
+		}
 	}
 	// Nor move it under another name.
 	if _, err := s.AddAnchor(ctx, "laptop", Anchor{Record: rec, Seq: 6, Head: hash("e"), Name: "beef"}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("another name: %v", err)
 	}
-	as, err := s.Anchors(ctx, rec)
-	if err != nil || len(as) != 3 || as[1].Head != hash("b") || as[2].Seq != 5 || as[0].Plane != "laptop" {
+	as, err := s.Anchors(ctx, "laptop", rec)
+	if err != nil || len(as) != 3 || as[1].Head != hash("b") || as[2].Seq != 5 || as[0].Plane != "laptop" || as[0].Name != "f00d" {
 		t.Fatalf("%+v %v", as, err)
+	}
+	if all, _ := s.Anchors(ctx, "", rec); len(all) != 6 {
+		t.Fatalf("every plane's: %+v", all)
 	}
 	// A second history under the same name shows up beside the first.
 	other := hash("9")
@@ -47,6 +53,9 @@ func TestAnchorsKeepTheFirstWord(t *testing.T) {
 	}
 	if hs, _ := s.Histories(ctx, "ci", "f00d"); len(hs) != 0 {
 		t.Fatal("another plane saw the histories")
+	}
+	if hs, _ := s.Histories(ctx, "ci", "beef"); len(hs) != 1 || hs[0].Seq != 5 || hs[0].Head != hash("e") {
+		t.Fatalf("the other plane's own history: %+v", hs)
 	}
 }
 

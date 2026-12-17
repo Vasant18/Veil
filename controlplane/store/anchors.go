@@ -10,16 +10,18 @@ import (
 
 // Anchors keep a copy of other stores' hash chains: Rewind sends the hash
 // of each record it appends. A timeline's chain shows an edit, but not a
-// rewrite of the whole history from the edit on; the copy here does.
+// rewrite of the whole history from the edit on; the copy here does. Each
+// plane keeps its own: a store's first hash is no secret, and a plane that
+// could claim a store by anchoring it first could lock its own plane out.
 const anchorSchema = `
 CREATE TABLE IF NOT EXISTS anchors (
+	plane  TEXT NOT NULL,
 	record TEXT NOT NULL,
 	seq    INTEGER NOT NULL,
 	head   TEXT NOT NULL,
 	name   TEXT NOT NULL,
-	plane  TEXT NOT NULL,
 	ts_ms  INTEGER NOT NULL,
-	PRIMARY KEY (record, seq)
+	PRIMARY KEY (plane, record, seq)
 );
 CREATE INDEX IF NOT EXISTS anchors_name ON anchors (plane, name);
 `
@@ -28,8 +30,6 @@ var (
 	// ErrConflict means a record was anchored before with another hash:
 	// the history it belongs to was rewritten.
 	ErrConflict = errors.New("anchored before with another hash")
-	// ErrNotYours means another plane anchors that record.
-	ErrNotYours = errors.New("another plane anchors this record")
 	// ErrInvalid means an anchor is not one.
 	ErrInvalid = errors.New("not an anchor")
 )
@@ -66,10 +66,9 @@ func (a Anchor) check() error {
 	return nil
 }
 
-// AddAnchor keeps a record's hash. Sending the same one again is fine; a
-// different hash for a record already anchored is ErrConflict, and a
-// record another plane anchors is ErrNotYours. It reports whether this was
-// new.
+// AddAnchor keeps a record's hash for a plane. Sending the same one again
+// is fine; a different hash for a record the plane already anchored is
+// ErrConflict. It reports whether this was new.
 func (s *Store) AddAnchor(ctx context.Context, plane string, a Anchor) (bool, error) {
 	if err := a.check(); err != nil {
 		return false, err
@@ -79,18 +78,16 @@ func (s *Store) AddAnchor(ctx context.Context, plane string, a Anchor) (bool, er
 		return false, err
 	}
 	defer tx.Rollback()
-	var owner, name string
-	switch err := tx.QueryRowContext(ctx, `SELECT plane, name FROM anchors WHERE record = ? LIMIT 1`, a.Record).Scan(&owner, &name); {
+	var name string
+	switch err := tx.QueryRowContext(ctx, `SELECT name FROM anchors WHERE plane = ? AND record = ? LIMIT 1`, plane, a.Record).Scan(&name); {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
 		return false, err
-	case owner != plane:
-		return false, fmt.Errorf("record %s: %w (%s)", a.Record[:12], ErrNotYours, owner)
 	case name != a.Name:
 		return false, fmt.Errorf("record %s is anchored under name %s, not %s: %w", a.Record[:12], name, a.Name, ErrConflict)
 	}
 	var head string
-	switch err := tx.QueryRowContext(ctx, `SELECT head FROM anchors WHERE record = ? AND seq = ?`, a.Record, a.Seq).Scan(&head); {
+	switch err := tx.QueryRowContext(ctx, `SELECT head FROM anchors WHERE plane = ? AND record = ? AND seq = ?`, plane, a.Record, a.Seq).Scan(&head); {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
 		return false, err
@@ -99,16 +96,18 @@ func (s *Store) AddAnchor(ctx context.Context, plane string, a Anchor) (bool, er
 	default:
 		return false, fmt.Errorf("record %d of %s was %w: %s, not %s", a.Seq, a.Record[:12], ErrConflict, head[:12], a.Head[:12])
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO anchors (record, seq, head, name, plane, ts_ms) VALUES (?, ?, ?, ?, ?, ?)`,
-		a.Record, a.Seq, a.Head, a.Name, plane, now()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO anchors (plane, record, seq, head, name, ts_ms) VALUES (?, ?, ?, ?, ?, ?)`,
+		plane, a.Record, a.Seq, a.Head, a.Name, now()); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
 }
 
-// Anchors lists a record's anchors, oldest first.
-func (s *Store) Anchors(ctx context.Context, record string) ([]Anchor, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT seq, head, name, plane, ts_ms FROM anchors WHERE record = ? ORDER BY seq`, record)
+// Anchors lists the anchors a plane keeps of a record, oldest first; with
+// no plane, every plane's.
+func (s *Store) Anchors(ctx context.Context, plane, record string) ([]Anchor, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT seq, head, name, plane, ts_ms FROM anchors
+		WHERE record = ? AND (? = '' OR plane = ?) ORDER BY plane, seq`, record, plane, plane)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +128,7 @@ func (s *Store) Anchors(ctx context.Context, record string) ([]Anchor, error) {
 func (s *Store) Histories(ctx context.Context, plane, name string) ([]Anchor, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT a.record, a.seq, a.head, a.ts_ms FROM anchors a
 		JOIN (SELECT record, max(seq) AS seq FROM anchors WHERE plane = ? AND name = ? GROUP BY record) m
-		ON a.record = m.record AND a.seq = m.seq ORDER BY a.ts_ms`, plane, name)
+		ON a.plane = ? AND a.record = m.record AND a.seq = m.seq ORDER BY a.ts_ms`, plane, name, plane)
 	if err != nil {
 		return nil, err
 	}
