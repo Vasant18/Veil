@@ -93,6 +93,9 @@ func (s *Server) Handler() http.Handler {
 	plane("GET /v1/plane/policy", s.planePolicy)
 	plane("POST /v1/plane/status", s.planeStatus)
 	plane("POST /v1/plane/audit", s.planeAudit)
+	plane("POST /v1/plane/anchor", s.addAnchor)
+	plane("GET /v1/plane/anchors", s.planeAnchors)
+	admin("GET /v1/anchors", s.anchors)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return mux
 }
@@ -150,8 +153,18 @@ func reply(w http.ResponseWriter, status int, v any) {
 }
 
 func storeError(w http.ResponseWriter, err error) {
-	if errors.Is(err, store.ErrNotFound) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
 		fail(w, http.StatusNotFound, err.Error())
+		return
+	case errors.Is(err, store.ErrConflict):
+		fail(w, http.StatusConflict, err.Error())
+		return
+	case errors.Is(err, store.ErrNotYours):
+		fail(w, http.StatusForbidden, err.Error())
+		return
+	case errors.Is(err, store.ErrInvalid):
+		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	log.Printf("veilcp: %v", err)
@@ -359,6 +372,63 @@ func (s *Server) planeAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, http.StatusAccepted, map[string]int{"stored": stored, "skipped": skipped})
+}
+
+// addAnchor keeps the hash of a record a Rewind store appended.
+func (s *Server) addAnchor(w http.ResponseWriter, r *http.Request) {
+	var a store.Anchor
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&a); err != nil {
+		fail(w, http.StatusBadRequest, "not an anchor: "+err.Error())
+		return
+	}
+	added, err := s.store.AddAnchor(r.Context(), plane(r), a)
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			log.Printf("veilcp: plane %s: %v", plane(r), err)
+		}
+		storeError(w, err)
+		return
+	}
+	status := http.StatusOK
+	if added {
+		status = http.StatusCreated
+	}
+	w.WriteHeader(status)
+}
+
+// planeAnchors lists a record's anchors, for the plane that anchors it;
+// with ?workspace= instead, every history the plane anchors under that
+// name. (?name= says which plane is asking.)
+func (s *Server) planeAnchors(w http.ResponseWriter, r *http.Request) {
+	if name := r.URL.Query().Get("workspace"); name != "" {
+		hs, err := s.store.Histories(r.Context(), plane(r), name)
+		if err != nil {
+			storeError(w, err)
+			return
+		}
+		reply(w, http.StatusOK, hs)
+		return
+	}
+	as, err := s.store.Anchors(r.Context(), r.URL.Query().Get("record"))
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	if len(as) > 0 && as[0].Plane != plane(r) {
+		fail(w, http.StatusForbidden, "another plane anchors this record")
+		return
+	}
+	reply(w, http.StatusOK, as)
+}
+
+// anchors lists a record's anchors, for the admin.
+func (s *Server) anchors(w http.ResponseWriter, r *http.Request) {
+	as, err := s.store.Anchors(r.Context(), r.URL.Query().Get("record"))
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	reply(w, http.StatusOK, as)
 }
 
 // dryrun replays the audit since ?since_ms (a day by default) against the

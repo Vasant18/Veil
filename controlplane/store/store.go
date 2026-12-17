@@ -63,7 +63,7 @@ func Open(path string) (*Store, error) {
 	// One connection: SQLite takes one writer at a time anyway, and this
 	// keeps every write in order without lock errors.
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(schema + anchorSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}

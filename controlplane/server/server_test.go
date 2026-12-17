@@ -189,3 +189,49 @@ this line is not json
 		t.Fatalf("a line too long: %d", code)
 	}
 }
+
+func TestAnchorsOverHTTP(t *testing.T) {
+	ts := start(t)
+	rec := strings.Repeat("a", 64)
+	body := func(seq int, head string) string {
+		b, _ := json.Marshal(store.Anchor{Record: rec, Seq: int64(seq), Head: head, Name: "f00d"})
+		return string(b)
+	}
+	if code, _ := call(t, ts, planeToken, "POST", "/v1/plane/anchor", body(1, rec)); code != http.StatusCreated {
+		t.Fatalf("first anchor: %d", code)
+	}
+	if code, _ := call(t, ts, planeToken, "POST", "/v1/plane/anchor", body(1, rec)); code != http.StatusOK {
+		t.Fatalf("again: %d", code)
+	}
+	if code, msg := call(t, ts, planeToken, "POST", "/v1/plane/anchor", body(1, strings.Repeat("b", 64))); code != http.StatusBadRequest {
+		t.Fatalf("record 1 under another name: %d %s", code, msg)
+	}
+	call(t, ts, planeToken, "POST", "/v1/plane/anchor", body(2, strings.Repeat("b", 64)))
+	if code, _ := call(t, ts, planeToken, "POST", "/v1/plane/anchor", body(2, strings.Repeat("c", 64))); code != http.StatusConflict {
+		t.Fatalf("a rewrite: %d", code)
+	}
+	if code, _ := call(t, ts, ciToken, "POST", "/v1/plane/anchor", body(3, strings.Repeat("c", 64))); code != http.StatusForbidden {
+		t.Fatalf("another plane: %d", code)
+	}
+	if code, _ := call(t, ts, ciToken, "GET", "/v1/plane/anchors?record="+rec, ""); code != http.StatusForbidden {
+		t.Fatalf("another plane reading: %d", code)
+	}
+	if code, _ := call(t, ts, "", "POST", "/v1/plane/anchor", body(3, strings.Repeat("c", 64))); code != http.StatusUnauthorized {
+		t.Fatalf("no token: %d", code)
+	}
+	code, out := call(t, ts, planeToken, "GET", "/v1/plane/anchors?record="+rec, "")
+	var as []store.Anchor
+	json.Unmarshal([]byte(out), &as)
+	if code != http.StatusOK || len(as) != 2 {
+		t.Fatalf("%d %s", code, out)
+	}
+	if code, _ := call(t, ts, adminToken, "GET", "/v1/anchors?record="+rec, ""); code != http.StatusOK {
+		t.Fatalf("admin: %d", code)
+	}
+	code, out = call(t, ts, planeToken, "GET", "/v1/plane/anchors?workspace=f00d", "")
+	var hs []store.Anchor
+	json.Unmarshal([]byte(out), &hs)
+	if code != http.StatusOK || len(hs) != 1 || hs[0].Seq != 2 {
+		t.Fatalf("histories: %d %s", code, out)
+	}
+}

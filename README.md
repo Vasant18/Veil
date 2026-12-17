@@ -381,6 +381,28 @@ for example:
 | Control characters from a plane reaching an admin's terminal | Plane errors are cleaned as stored, audit lines must be UTF-8 and have controls escaped, and `veilctl` cleans what it prints | `TestControlCharactersInALineAreEscaped`, `TestPlanesReport` |
 | A rule that reads arguments, dry-run on calls whose arguments were not kept | Counted as "cannot tell", not guessed; `[mcp] record_args = true` keeps them, redacted by every detector and at most 4 KiB | `TestAPolicyIsReplayedOnRecordedTraffic`, `recorded_arguments_are_scrubbed_and_capped` |
 
+### Anchors for Rewind
+
+`veilcp` also keeps a copy of [Rewind](https://github.com/Vasant18/rewind)'s
+hash chains, out of reach of the store they come from:
+- **What it keeps.** A recorder, with a plane token, sends the hash of each
+  record it appends (`POST /v1/plane/anchor`), filed under the store's first
+  record and a hash of its workspace's path.
+- **The first word stands.** The same anchor sent again is fine. Another
+  hash for a record already anchored is refused with 409: the history was
+  rewritten. A store another plane anchors is refused with 403.
+- **What it catches.** `GET /v1/plane/anchors` lets the recorder hold its
+  store to the copy. That catches what a store's own chain cannot: a rewrite
+  with every hash after it recomputed, records cut from the end, and a store
+  swapped for a fresh one.
+
+| Failure | Behaviour | Test |
+|---|---|---|
+| A record anchored again with another hash | Refused with 409, and logged | `TestAnchorsKeepTheFirstWord`, `TestAnchorsOverHTTP` |
+| A plane anchoring, or reading, another plane's store | Refused with 403; which plane comes from the token | `TestAnchorsOverHTTP` |
+| A store moved under another workspace's name | Refused as a conflict | `TestAnchorsKeepTheFirstWord` |
+| An anchor that is not one | Refused with 400: hashes must be 64 hex characters, record 1's hash must be the store's own name | `TestAnchorsMustBeAnchors` |
+
 **What milestone 5 does not do yet:** one `veilcp`, one SQLite file: no
 replication, so if it is down planes keep their last policy but get no new
 one. Limits are still per plane. Tokens live in a file and the environment,
