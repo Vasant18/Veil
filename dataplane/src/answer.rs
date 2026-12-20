@@ -4,7 +4,7 @@
 //! arrives. A copy is decoded on the side (server-sent events for a stream,
 //! the JSON for a plain reply) into a summary: the model, tokens used, why
 //! it stopped, which tools it called, and any secrets in what it wrote.
-//! Changing the answer as it streams is the next milestone; this one sees it.
+//! Changing the answer as it streams is `rewrite`'s job; this module only reads it.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};

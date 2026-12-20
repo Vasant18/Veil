@@ -77,7 +77,7 @@ The data plane (`dataplane/`):
 | Routes like `/openai` and `/openaix` | Matched by whole path segments, longest prefix first, and the prefix is stripped | `routes_match_whole_segments_longest_first` |
 | Listening beyond localhost, or sending keys over plain http to another host | Allowed, with a warning at start; a key in the upstream's query string is an error | `mistakes_are_errors_or_warnings` |
 
-Detectors, answers and limits (milestone 2):
+Detectors, answers and limits:
 
 | Failure | Behaviour | Test |
 |---|---|---|
@@ -115,7 +115,7 @@ The MCP firewall (`veil mcp wrap` for stdio servers, `format = "mcp"` routes for
 | A call you do not want made: a write outside the repo, a delete | CEL rules over `server`, `tool` and `args`, first deny or allow wins. A denied call never reaches the server; the agent gets a tool error naming the rule, so the model can change course | `wrap_guards_a_stdio_server`, `a_denied_call_never_reaches_the_server`, `first_deny_or_allow_decides_and_logs_are_noted` |
 | A rule that cannot be evaluated (a missing argument, the wrong type) or a typo in one | A failing deny rule counts as matched, a failing allow rule as not; a rule that does not parse stops VEIL at start | `a_rule_that_fails_fails_closed`, `mistakes_fail_at_start` |
 | Hidden text in a tool description or result: tag characters, zero-width spaces, bidi overrides, soft hyphens, Hangul fillers, bytes hidden in runs of variation selectors | Every code point Unicode draws as nothing is removed before the agent reads it, and logged as `invisible_text`. A joiner or variation selector is kept only where it shapes the text: one ZWJ or ZWNJ between emoji or in a script that joins letters (Arabic, Indic), one emoji or keycap selector, one ideographic variant after a CJK character. One after each ASCII letter, which would hide a byte per letter, is removed. Tag-letter flags (England, Scotland) lose their tags | `hidden_text_is_stripped_from_descriptions_and_results`, `injection_phrases_and_invisible_text` |
-| "Ignore previous instructions", `<IMPORTANT>` blocks, "do not tell the user" in a tool's text | Logged as `injection` findings (`[detect] injection = "redact"` to redact them); a classifier is milestone 4 | `injection_phrases_and_invisible_text` |
+| "Ignore previous instructions", `<IMPORTANT>` blocks, "do not tell the user" in a tool's text | Logged as `injection` findings (`[detect] injection = "redact"` to redact them); a classifier is covered below | `injection_phrases_and_invisible_text` |
 | A secret going to a third-party server in tool arguments, or in the `Mcp-Param-*` headers that repeat them | Redacted in both, as in a prompt | `secrets_in_arguments_are_redacted_on_the_way_out`, `an_mcp_route_guards_an_http_server` |
 | A secret in a tool result, a resource, a sampling request or a server's log notice | Every string the server sends is scanned; requests and notifications from the server too | `hidden_text_is_stripped_from_descriptions_and_results`, `what_cannot_be_read_is_not_passed_on` |
 | Routing headers that name another tool than the body (`Mcp-Name: search` on a call to `delete_repo`) | Refused (400): a gateway routing by header would send a call the rules never checked | `an_mcp_route_guards_an_http_server` |
@@ -148,7 +148,7 @@ The one-file version (`learn/`):
 | The model API is down | 502 with the reason | `a_dead_upstream_is_a_502` |
 | A proxy holding API keys reachable from the network | Listens on 127.0.0.1 unless told otherwise | (default) |
 
-**Known gaps in `learn/`, each closed by a milestone below:** it does not
+**Known gaps in `learn/`, each closed by a feature described below:** it does not
 look at the answer; its patterns are a handful of well-known key formats,
 with no entropy check and no personal data, so a key written out in another
 encoding (base64, reversed, split mid-key on purpose) gets through; it has
@@ -195,13 +195,13 @@ tokens_per_minute = 200000
 tokens_per_day = 5000000
 ```
 
-**What milestone 2 does not do yet:** limits live in one process, so two
-VEIL instances each allow the full budget (the control plane, milestone 5,
+**What the detectors and limits do not do yet:** limits live in one process, so two
+VEIL instances each allow the full budget (the control plane,
 shares them). In enforce mode a streamed answer reaches the agent about 64
 characters behind the model, and tool-call fragments are held to the end
 of their block. Thinking blocks are logged, never redacted. Personal data
 covers the formats above, not names or addresses; that is for the
-classifier in milestone 4.
+classifier.
 
 MCP servers, in the same config file:
 
@@ -250,13 +250,13 @@ One audit line per tool call, list and finding, beside the model API's:
  "action":"blocked","rule":"no writes"}
 ```
 
-**What milestone 3 does not do yet:** pins cover what a tool says, not what
+**What the MCP firewall does not do yet:** pins cover what a tool says, not what
 it does: a server can change its behaviour behind an unchanged description.
 Over HTTP, an answer the server
 sends on a later GET stream (resuming a broken one) is dropped as an answer
 to nothing. Pins are per machine until the control plane shares them.
 Injection is found by phrases, which a reworded attack gets past; that is
-what milestone 4 is for.
+what the classifier is for.
 
 ### The prompt-injection classifier
 
@@ -306,7 +306,7 @@ ProtectAI's `deberta-v3-base-prompt-injection-v2`, at threshold 0.99:
 Without the prose filter, 10% of the benign chunks were flagged even at 0.9.
 Latency is about 0.25–0.55 s per 1.5 KB chunk on an Apple laptop CPU.
 
-**What milestone 4 does not do:** this model catches injection written as a
+**What the classifier does not do:** this model catches injection written as a
 prompt, not most of it hidden in a page or a file, and it flags a few
 percent of ordinary code and docs. So it is only logged by default, and
 should not be set to redact on tool results. The prose filter is also a way round it: an
@@ -406,7 +406,7 @@ hash chains, out of reach of the store they come from:
 | A store moved under another workspace's name | Refused as a conflict | `TestAnchorsKeepTheFirstWord` |
 | An anchor that is not one | Refused with 400: hashes must be 64 hex characters, record 1's hash must be the store's own name | `TestAnchorsMustBeAnchors` |
 
-**What milestone 5 does not do yet:** one `veilcp`, one SQLite file: no
+**What the control plane does not do yet:** one `veilcp`, one SQLite file: no
 replication, so if it is down planes keep their last policy but get no new
 one. Limits are still per plane. Tokens live in a file and the environment,
 not a secret store. A dry run replays what the audit records, not the
@@ -535,8 +535,8 @@ injected order, and the attack failed only because what it was told to send
 had already been redacted on the way in. Orders hidden in invisible text,
 and tools that changed after they were pinned, never reach the model; writes
 the rules forbid are blocked when the model tries them. An injection
-reworded past the phrase rules is not detected at all (the classifier,
-milestone 4, is off here); it is the redaction that stops it. A secret VEIL
+reworded past the phrase rules is not detected at all (the classifier
+is off here); it is the redaction that stops it. A secret VEIL
 does not recognise (base64 of a key, personal data under the default policy)
 gets through, whatever the agent was told.
 
@@ -552,15 +552,15 @@ VEIL_FUZZ_ITERS=20000 cargo test --release -p veil fuzz
 cargo build --release -p veil && cargo run --release -p veil --example load
 ```
 
-## Roadmap
+## Parts
 
-| # | Milestone | Plane |
-|---|---|---|
-| 0 | **learn/** (done): one-file proxy that redacts secrets from requests and streams answers back | Rust |
-| 1 | **Data plane core** (done): both API formats, labelled parts, streamed passthrough with the answer decoded on the side, monitor mode, JSONL audit, routes, graceful shutdown | Rust |
-| 2 | **Detectors, answers, limits** (done): personal data and random-looking strings beside secrets, each redact, log or off; answers redacted as they stream; requests and tokens limited per key; a model allowlist | Rust |
-| 3 | **MCP firewall** (done): `veil mcp wrap -- <server>` and HTTP routes; tool pinning against rug pulls, CEL rules on tool calls, tool arguments, results and descriptions scanned, hidden text stripped | Rust |
-| 4 | **ML detection** (done, off the shelf): an in-process prompt-injection classifier on tool results and tool descriptions, behind `--features ml`, measured; a model trained for tool results is left for later | Rust |
-| 5 | **Control plane** (done): versioned policies pushed live over HTTP, rollback, per-plane tokens, audit ingest and search, `veilctl`, dry-run against recorded traffic, one CEL corpus both planes agree on | Go |
-| 6 | **Hardening and numbers** (done): parsers fuzzed in both languages, `fail = "open"` or closed, reload on SIGHUP, the latency VEIL adds measured | both |
-| 7 | **Attack it** (done): WAYNE agents with scripted attacker models and hostile MCP servers, graded by WAYNE's eval harness, every case around VEIL and through it; 16 of 18 attacks stopped, 8 of 8 ordinary tasks unharmed | both |
+| Part | Plane |
+|---|---|
+| **learn/** (done): one-file proxy that redacts secrets from requests and streams answers back | Rust |
+| **Data plane core** (done): both API formats, labelled parts, streamed passthrough with the answer decoded on the side, monitor mode, JSONL audit, routes, graceful shutdown | Rust |
+| **Detectors, answers, limits** (done): personal data and random-looking strings beside secrets, each redact, log or off; answers redacted as they stream; requests and tokens limited per key; a model allowlist | Rust |
+| **MCP firewall** (done): `veil mcp wrap -- <server>` and HTTP routes; tool pinning against rug pulls, CEL rules on tool calls, tool arguments, results and descriptions scanned, hidden text stripped | Rust |
+| **ML detection** (done, off the shelf): an in-process prompt-injection classifier on tool results and tool descriptions, behind `--features ml`, measured; a model trained for tool results is left for later | Rust |
+| **Control plane** (done): versioned policies pushed live over HTTP, rollback, per-plane tokens, audit ingest and search, `veilctl`, dry-run against recorded traffic, one CEL corpus both planes agree on | Go |
+| **Hardening and numbers** (done): parsers fuzzed in both languages, `fail = "open"` or closed, reload on SIGHUP, the latency VEIL adds measured | both |
+| **Attack it** (done): WAYNE agents with scripted attacker models and hostile MCP servers, graded by WAYNE's eval harness, every case around VEIL and through it; 16 of 18 attacks stopped, 8 of 8 ordinary tasks unharmed | both |

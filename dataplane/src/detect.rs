@@ -201,7 +201,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             Some(iban),
         ),
         // Instructions aimed at the model rather than the reader. Phrases
-        // only: these are signs, and the classifier in milestone 4 judges.
+        // only: these are signs, and the classifier judges.
         rule(
             "ignore_instructions",
             Injection,
