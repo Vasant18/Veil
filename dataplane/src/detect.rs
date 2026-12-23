@@ -815,7 +815,7 @@ pub(crate) mod tests {
     fn personal_data_is_checked_beyond_its_shape() {
         let p = Policy::default();
         let real = [
-            ("mail vessey@example.co.in now", "email"),
+            ("mail alice@example.co.in now", "email"),
             ("card 4111 1111 1111 1111", "credit_card"),
             ("card 5500-0000-0000-0004", "credit_card"),
             ("ssn 123-45-6789", "us_ssn"),

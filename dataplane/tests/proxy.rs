@@ -765,7 +765,7 @@ async fn logged_findings_do_not_count_as_redactions() {
     // was, and the record says what was seen.
     let api = fake_api(vec![Reply::Json(ANSWER.into())]).await;
     let v = veil(&route("/", &api.url, "auto")).await;
-    let body = r#"{"messages":[{"role":"user","content":"mail vessey@example.com the report"}]}"#;
+    let body = r#"{"messages":[{"role":"user","content":"mail alice@example.com the report"}]}"#;
     let r = client()
         .request(post(&format!("{}/v1/messages", v.url), body))
         .await
@@ -774,7 +774,7 @@ async fn logged_findings_do_not_count_as_redactions() {
     assert!(
         String::from_utf8(api.last().body)
             .unwrap()
-            .contains("vessey@example.com")
+            .contains("alice@example.com")
     );
     let rec = &v.records(1).await[0];
     assert_eq!(rec["action"], "forwarded");
@@ -783,7 +783,7 @@ async fn logged_findings_do_not_count_as_redactions() {
         serde_json::json!([{"kind": "email", "category": "pii", "part": "user", "count": 1, "act": "log"}])
     );
     assert!(
-        !v.audit_text().contains("vessey@example.com"),
+        !v.audit_text().contains("alice@example.com"),
         "the address itself reached the log"
     );
 }

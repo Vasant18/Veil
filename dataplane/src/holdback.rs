@@ -431,9 +431,9 @@ mod tests {
         let mut h = Holdback::new(Policy::default(), Text::Prose);
         // Personal data is logged by default, not redacted.
         let out = h.push(
-            "mail vessey@example.com about it, please, and then write enough after it that the address is well clear of the held tail",
+            "mail alice@example.com about it, please, and then write enough after it that the address is well clear of the held tail",
         );
-        assert!(out.contains("vessey@example.com"));
+        assert!(out.contains("alice@example.com"));
         h.finish();
         assert!(h.redacted.is_empty());
         let mut h = Holdback::new(Policy::default(), Text::Prose);
