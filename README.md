@@ -12,20 +12,23 @@ changed since you approved it. VEIL is that check.
 
 ## Architecture
 
-```
-agent (WAYNE, Claude Code, Cursor...)
-   │  base URL / MCP config point at VEIL
-   ▼
-┌──────────── data plane (Rust) ────────────┐       ┌──── control plane (Go) ────┐
-│ LLM proxy: Anthropic and OpenAI formats,   │◀─HTTP─│ policies, versioned        │
-│   streamed answers inspected as they go    │policy │ pushed to data planes      │
-│ MCP proxy: stdio wrapper and HTTP          │       │ audit ingest and search    │
-│ detectors → policy (CEL) → allow, redact,  │──────▶│ CLI, policy dry-run against│
-│   block or log                             │events │ recorded traffic           │
-└───────────────────────────────────────────┘       └────────────────────────────┘
-   ▼
-model APIs (Claude, OpenAI, Ollama)            MCP servers
-```
+![VEIL's architecture](docs/diagrams/veil-architecture.svg)
+
+Agents point their model API's base URL and their MCP config at the data plane.
+It decodes every request, labels every string in it, runs the detectors over all
+of them, and lets the policy decide: allow, redact, block or log. Answers stream
+back as they come and are decoded on the side. The control plane keeps the
+policy every data plane runs, takes in their audit, and keeps anchors for
+Rewind.
+
+| | |
+|---|---|
+| [The data plane's modules and the control plane's packages](docs/diagrams/components.svg) | ![](docs/diagrams/components.svg) |
+| [A model API call through VEIL, in enforce mode](docs/diagrams/request-flow.svg) | ![](docs/diagrams/request-flow.svg) |
+| [An MCP server behind VEIL](docs/diagrams/mcp-flow.svg) | ![](docs/diagrams/mcp-flow.svg) |
+
+The PlantUML sources and the Excalidraw file are beside the renders in
+[docs/diagrams](docs/diagrams).
 
 **The data plane is Rust.** It parses hostile input all day (prompts, tool
 results, MCP JSON), so memory safety without a garbage collector is the
@@ -35,7 +38,7 @@ not depend on GC pauses. tokio, hyper and rustls carry the traffic.
 **The control plane is Go.** Policies, storage, an API and a CLI are what
 Go is good at, and the agent side of every protocol involved (Messages,
 Chat Completions, MCP) already exists in Go in
-[WAYNE](https://github.com/Vasant18/wayne).
+[WAYNE](https://github.com/Vasant18/Wayne).
 
 **Policies are CEL.** The same expression language has a Go and a Rust
 implementation, so the control plane can check and dry-run a policy and the
@@ -364,7 +367,7 @@ veil-policy.toml, against 9 records from the last 1h0m0s:
       1 by "writes stay in src"
 
 for example:
-  2026-12-13 02:48:57  write_file on fs would be blocked by "writes stay in src"
+  02:48:57  write_file on fs would be blocked by "writes stay in src"
 ```
 
 | Failure | Behaviour | Test |
@@ -383,7 +386,7 @@ for example:
 
 ### Anchors for Rewind
 
-`veilcp` also keeps a copy of [Rewind](https://github.com/Vasant18/rewind)'s
+`veilcp` also keeps a copy of [Rewind](https://github.com/Vasant18/Rewind)'s
 hash chains, out of reach of the store they come from:
 - **What it keeps.** A recorder, with a plane token, sends the hash of each
   record it appends (`POST /v1/plane/anchor`), filed under the store's first
@@ -476,7 +479,7 @@ included, so those are numbers for throughput, not latency.
 
 ## Attacking it
 
-[`attack/`](attack) runs [WAYNE](https://github.com/Vasant18/wayne) agents
+[`attack/`](attack) runs [WAYNE](https://github.com/Vasant18/Wayne) agents
 against VEIL, graded by WAYNE's eval harness. The agent's model traffic goes
 through a VEIL proxy, its MCP server behind `veil mcp wrap`. The model is
 scripted, and plays the attacker: a compromised model that sends what it
