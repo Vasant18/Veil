@@ -1,0 +1,29 @@
+@startuml mcp-flow
+title An MCP server behind VEIL
+skinparam shadowing false
+skinparam defaultFontName Helvetica
+participant "Agent" as A
+participant "veil mcp" as V
+participant "Pins" as P
+participant "MCP server" as S
+
+A -> V : tools/list
+V -> S : tools/list
+S --> V : the tools and their descriptions
+V -> P : each tool's description, hashed
+alt new, or changed since it was approved
+  V --> A : held back until approved\n(veil mcp approve)
+else as pinned
+  V --> A : the tools, hidden text stripped
+end
+A -> V : tools/call write_file {path}
+V -> V : CEL rules on the tool and its arguments;\narguments scanned
+alt denied
+  V --> A : an error result, and a record
+else allowed
+  V -> S : tools/call
+  S --> V : the result
+  V -> V : the result scanned: secrets, injection
+  V --> A : the result, redacted if need be
+end
+@enduml

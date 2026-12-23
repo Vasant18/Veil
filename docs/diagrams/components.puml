@@ -1,0 +1,43 @@
+@startuml components
+title VEIL: the data plane's modules and the control plane's packages
+left to right direction
+skinparam componentStyle rectangle
+skinparam shadowing false
+skinparam defaultFontName Helvetica
+skinparam ArrowFontSize 11
+skinparam packageStyle rectangle
+
+package "dataplane (Rust)" {
+  component "proxy\nroutes, upstreams" as proxy
+  component "inspect, rewrite\nlabelled parts" as inspect
+  component "answer, holdback\nstreams on the side" as answer
+  component "detect, classify\nfindings" as detect
+  component "rules, limits\nCEL, quotas" as rules
+  component "mcp, mcp_wrap,\nmcp_http, pins" as mcp
+  component "audit\nJSONL, scrubbed" as audit
+  component "control\npolicy pulls,\naudit pushes" as control
+}
+package "controlplane (Go)" {
+  component "server\nHTTP API" as server
+  component "policy\nCEL checks" as policy
+  component "store\nSQLite" as store
+  component "dryrun\nrecorded traffic" as dryrun
+  component "veilcp, veilctl" as cmd
+}
+component "attack\nthe attack suite" as attack
+
+proxy --> inspect
+proxy --> answer
+inspect --> detect
+answer --> detect
+detect --> rules
+mcp --> detect
+mcp --> rules
+rules --> audit
+control --> server : HTTP, a plane token
+cmd --> server
+server --> policy
+server --> store
+server --> dryrun
+attack --> proxy : WAYNE agents through it
+@enduml

@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1640" height="1200" viewBox="0 0 1640 1200">
+<rect width="1640" height="1200" fill="#1e1e1e"/>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
+<rect x="40" y="130" width="340" height="360" rx="14" fill="#e8a23d" fill-opacity="0.08" stroke="#e8a23d" stroke-width="1"/>
+<rect x="540" y="130" width="540" height="760" rx="14" fill="#e06c6c" fill-opacity="0.08" stroke="#e06c6c" stroke-width="1"/>
+<rect x="1240" y="130" width="360" height="360" rx="14" fill="#5fbf8f" fill-opacity="0.08" stroke="#5fbf8f" stroke-width="1"/>
+<rect x="540" y="950" width="540" height="200" rx="14" fill="#4aa3df" fill-opacity="0.08" stroke="#4aa3df" stroke-width="1"/>
+<rect x="70" y="190" width="280" height="120" rx="14" fill="#262626" stroke="#e8a23d" stroke-width="2"/>
+<rect x="570" y="190" width="480" height="120" rx="14" fill="#262626" stroke="#e06c6c" stroke-width="2"/>
+<rect x="570" y="350" width="480" height="120" rx="14" fill="#262626" stroke="#e06c6c" stroke-width="2"/>
+<rect x="570" y="510" width="480" height="120" rx="14" fill="#262626" stroke="#e06c6c" stroke-width="2"/>
+<rect x="570" y="670" width="480" height="120" rx="14" fill="#262626" stroke="#e06c6c" stroke-width="2"/>
+<rect x="1270" y="190" width="300" height="100" rx="14" fill="#262626" stroke="#5fbf8f" stroke-width="2"/>
+<rect x="1270" y="350" width="300" height="100" rx="14" fill="#262626" stroke="#5fbf8f" stroke-width="2"/>
+<rect x="570" y="1000" width="480" height="120" rx="14" fill="#262626" stroke="#4aa3df" stroke-width="2"/>
+<rect x="1270" y="1010" width="300" height="100" rx="14" fill="#262626" stroke="#b48ad8" stroke-width="2"/>
+<text x="40" y="62.0" font-family="Helvetica, Arial, sans-serif" font-size="28" fill="#f2f2f2">VEIL</text>
+<text x="40" y="93.0" font-family="Helvetica, Arial, sans-serif" font-size="15" fill="#9aa0a6">An AI firewall: inline between agents and the model APIs and MCP servers they talk to</text>
+<text x="56" y="154.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#e8a23d">AGENTS</text>
+<text x="556" y="154.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#e06c6c">DATA PLANE: veil (Rust)</text>
+<text x="1256" y="154.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#5fbf8f">WHAT THEY TALK TO</text>
+<text x="556" y="974.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#4aa3df">CONTROL PLANE: veilcp (Go)</text>
+<text x="86" y="222.0" font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#f2f2f2">Agents</text>
+<text x="86" y="250.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">WAYNE, Claude Code,</text>
+<text x="86" y="271.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">Cursor: their base URL and</text>
+<text x="86" y="292.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">MCP config point at VEIL</text>
+<text x="586" y="222.0" font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#f2f2f2">LLM proxy</text>
+<text x="586" y="250.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">Anthropic and OpenAI formats; a streamed</text>
+<text x="586" y="271.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">answer passes as it comes and is</text>
+<text x="586" y="292.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">decoded on the side</text>
+<text x="586" y="382.0" font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#f2f2f2">MCP firewall</text>
+<text x="586" y="410.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">Tools pinned against rug pulls; CEL</text>
+<text x="586" y="431.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">rules on calls; arguments, results and</text>
+<text x="586" y="452.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">descriptions scanned, hidden text stripped</text>
+<text x="586" y="542.0" font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#f2f2f2">Detectors</text>
+<text x="586" y="570.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">Secrets, personal data, random strings,</text>
+<text x="586" y="591.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">injection phrases, and a classifier if</text>
+<text x="586" y="612.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">built with ml: on every part of both</text>
+<text x="586" y="702.0" font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#f2f2f2">Policy and audit</text>
+<text x="586" y="730.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">CEL decides: allow, redact, block or log;</text>
+<text x="586" y="751.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">monitor changes nothing and says what</text>
+<text x="586" y="772.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">enforce would do; every call a record</text>
+<text x="1286" y="222.0" font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#f2f2f2">Model APIs</text>
+<text x="1286" y="250.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">Claude, OpenAI,</text>
+<text x="1286" y="271.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">Ollama</text>
+<text x="1286" y="382.0" font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#f2f2f2">MCP servers</text>
+<text x="1286" y="410.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">over HTTP routes, or stdio</text>
+<text x="1286" y="431.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">under veil mcp wrap</text>
+<text x="586" y="1032.0" font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#f2f2f2">veilcp and veilctl</text>
+<text x="586" y="1060.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">Versioned policies pushed live, rollback;</text>
+<text x="586" y="1081.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">audit ingest and search; dry-runs on</text>
+<text x="586" y="1102.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">recorded traffic; anchors for Rewind</text>
+<text x="1286" y="1042.0" font-family="Helvetica, Arial, sans-serif" font-size="20" fill="#f2f2f2">Rewind</text>
+<text x="1286" y="1070.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">anchors each record's</text>
+<text x="1286" y="1091.0" font-family="Helvetica, Arial, sans-serif" font-size="14" fill="#9aa0a6">hash in veilcp</text>
+<text x="472" y="343.0" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#9aa0a6">tool calls</text>
+<path d="M350.0,230.0 L570.0,230.0" fill="none" stroke="#c9ccd1" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<text x="400" y="215.0" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#9aa0a6">prompts, results</text>
+<path d="M350.0,280.0 L434.0,280.0 L441.9,280.7 L448.4,282.9 L453.5,286.5 L457.1,291.6 L459.3,298.1 L460.0,306.0 L460.0,384.0 L460.7,391.9 L462.9,398.4 L466.5,403.5 L471.6,407.1 L478.1,409.3 L486.0,410.0 L570.0,410.0" fill="none" stroke="#c9ccd1" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<path d="M1050.0,240.0 L1270.0,240.0" fill="none" stroke="#c9ccd1" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<text x="1100" y="225.0" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#9aa0a6">checked, redacted</text>
+<path d="M1050.0,400.0 L1270.0,400.0" fill="none" stroke="#c9ccd1" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<text x="1100" y="385.0" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#9aa0a6">allowed calls</text>
+<path d="M810.0,470.0 L810.0,510.0" fill="none" stroke="#c9ccd1" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<path d="M810.0,630.0 L810.0,670.0" fill="none" stroke="#c9ccd1" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<path d="M810.0,790.0 L810.0,1000.0" fill="none" stroke="#c9ccd1" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="822" y="943.0" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#9aa0a6">policies down, audit up</text>
+<path d="M1270.0,1060.0 L1050.0,1060.0" fill="none" stroke="#c9ccd1" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<text x="1100" y="1045.0" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#9aa0a6">anchors</text>
+</svg>
