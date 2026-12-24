@@ -17,6 +17,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/Vasant18/veil/controlplane/agents"
+	"github.com/Vasant18/veil/controlplane/risk"
 	"github.com/Vasant18/veil/controlplane/token"
 )
 
@@ -228,7 +229,22 @@ func perms(where string, list []string) ([]perm, error) {
 	return out, errors.Join(errs...)
 }
 
-// ApprovalTTL is how long a person has to decide.
+// RiskWeights are the caps on the risk score's factors: the policy's, or the
+// defaults for what it leaves out.
+func (p *Policy) RiskWeights() risk.Weights {
+	w := risk.Defaults()
+	if p.Risk == nil || p.Risk.Weights == nil {
+		return w
+	}
+	for dst, src := range map[*int]*int{&w.Denied: p.Risk.Weights.Denied, &w.Findings: p.Risk.Weights.Findings, &w.FirstUse: p.Risk.Weights.FirstUse, &w.Rate: p.Risk.Weights.Rate, &w.Untrusted: p.Risk.Weights.Untrusted} {
+		if src != nil {
+			*dst = *src
+		}
+	}
+	return w
+}
+
+// ApprovalWindow is how long a person has to decide.
 func (p *Policy) ApprovalWindow() time.Duration { return p.ttl }
 
 // Normal is the policy as the control plane stores it: re-encoded, so two

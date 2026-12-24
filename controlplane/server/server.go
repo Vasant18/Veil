@@ -126,6 +126,7 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /v1/decisions/checkpoints", s.listCheckpoints)
 	admin("POST /v1/decisions/checkpoint", s.forceCheckpoint)
 	admin("POST /v1/authz/dryrun", s.dryrunAuthz)
+	admin("GET /v1/agents/{name}/risk", s.agentRisk)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return mux
 }

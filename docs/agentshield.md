@@ -197,20 +197,27 @@ came with no token.
 
 ### Risk (`controlplane/risk`)
 
-The score runs from 0 to 100 and is the sum of capped, explained factors.
-Each is computed from the decision log and from audit lines the data planes
-send:
+The score runs from 0 to 100 and is the sum of five capped, explained
+factors. Each is computed from what the control plane has seen of the agent:
 
-| Factor | Up to |
-|---|---|
-| Denied calls by this agent in the last hour | 30 |
-| Injection or secret findings in this agent's MCP traffic in the last hour | 30 |
-| First time this agent calls this tool | 10 |
-| Calls in the last minute far above the agent's usual rate | 20 |
-| The agent's `tier` attribute (`untrusted` 20, `standard` 0) | 20 |
+| Factor | What it counts | Per unit | Cap |
+|---|---|---|---|
+| `denied` | calls the agent was refused in the last hour | 3 | 30 |
+| `findings` | secret, injection and prompt-injection-classifier findings in the agent's MCP traffic in the last hour, from the audit lines that name it | 5 | 30 |
+| `first_use` | the agent's first call to this tool | – | 10 |
+| `rate` | calls in the last minute above the larger of 10 and five times the agent's usual per-minute rate; full weight at twice the limit | – | 20 |
+| `untrusted` | the agent's `tier` attribute is `untrusted` | – | 20 |
 
-The weights are policy settings. `veilctl agent risk finance-agent` shows
-the score and why.
+The caps are policy settings (`[risk.weights]`). Calls are counted in minute
+buckets: the last minute is the current bucket plus the part of the one before
+that is still inside 60 seconds, and the usual rate is the last day's calls
+except the last two minutes. A call refused because of the agent's risk is not
+counted as a refusal: otherwise an agent that kept asking would keep itself
+locked out for as long as it asked. All five factors are always present, so a
+rule can read `risk.factors.denied`; `GET /v1/agents/{name}/risk` shows the
+score and what each factor counted, and each decision entry records both. The
+audit lines come from the data planes, which are trusted to name the agent
+correctly; a data plane could raise the risk of an agent it does not serve.
 
 ### Approvals (`controlplane/approvals`)
 
@@ -407,7 +414,7 @@ Tests use WAYNE's scripted model. A real model key is read only from
 | Token login, issue, verify, revoke, issuer key rotation | done |
 | Authorization policy and decisions | done |
 | Decision log and checkpoints | done |
-| Risk score | planned |
+| Risk score | done |
 | Approvals | planned |
 | Data plane enforcement (wrap and HTTP) | planned |
 | veilctl commands | planned |

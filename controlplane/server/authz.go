@@ -245,9 +245,21 @@ func (s *Server) decide(ctx context.Context, plane string, b authorizeBody) (Ans
 		return Answer{}, body, err
 	}
 	body.Agent, body.JTI, body.Scopes, body.Iat, body.Exp = agent.Name, claims.JTI, claims.Scopes, claims.Iat, claims.Exp
+	now := s.now()
+	score, err := s.riskFor(ctx, agent, b.Server, b.Tool, policy.RiskWeights(), now)
+	if err != nil {
+		return Answer{}, body, err
+	}
+	body.Risk, body.Factors = score.Total, score.Factors
 	d := policy.Decide(authz.Input{
-		Agent: agent, Claims: claims, Plane: plane, Server: b.Server, Tool: b.Tool, Args: b.Args, Now: s.now(),
+		Agent: agent, Claims: claims, Plane: plane, Server: b.Server, Tool: b.Tool, Args: b.Args,
+		Risk: authzRisk(score), Now: now,
 	})
+	// A call refused for the agent's risk does not add to its risk: that
+	// would keep a quiet agent locked out for as long as it asked.
+	if err := s.store.NoteCall(ctx, agent.Name, b.Server, b.Tool, d.Effect == authz.Deny && d.Step != authz.StepRiskDeny, now); err != nil {
+		return Answer{}, body, err
+	}
 	a, bd, _ := finish(Answer{Decision: d, Agent: agent.Name})
 	return a, bd, nil
 }
