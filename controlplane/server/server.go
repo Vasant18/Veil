@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Vasant18/veil/controlplane/agents"
 	"github.com/Vasant18/veil/controlplane/dryrun"
 	"github.com/Vasant18/veil/controlplane/policy"
 	"github.com/Vasant18/veil/controlplane/store"
@@ -96,6 +97,14 @@ func (s *Server) Handler() http.Handler {
 	plane("POST /v1/plane/anchor", s.addAnchor)
 	plane("GET /v1/plane/anchors", s.planeAnchors)
 	admin("GET /v1/anchors", s.anchors)
+	admin("POST /v1/agents", s.addAgent)
+	admin("GET /v1/agents", s.listAgents)
+	admin("GET /v1/agents/{name}", s.getAgent)
+	admin("POST /v1/agents/{name}", s.updateAgent)
+	admin("POST /v1/agents/{name}/disable", s.setAgentStatus(agents.Disabled))
+	admin("POST /v1/agents/{name}/enable", s.setAgentStatus(agents.Active))
+	admin("POST /v1/agents/{name}/keys", s.addAgentKey)
+	admin("DELETE /v1/agents/{name}/keys/{kid}", s.removeAgentKey)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return mux
 }

@@ -319,7 +319,7 @@ Tests use WAYNE's scripted model. A real model key is read only from
 
 | Part | Status |
 |---|---|
-| Agent registry and keys | planned |
+| Agent registry and keys | done |
 | Token login, issue, verify, revoke, issuer key rotation | planned |
 | Authorization policy and decisions | planned |
 | Risk score | planned |
