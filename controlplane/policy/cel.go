@@ -66,6 +66,10 @@ func Compile(rule string) (*Program, error) {
 	return &Program{prg}, nil
 }
 
+// Unsupported lists what an expression calls that the data plane's CEL
+// evaluator does not have. Other rule languages in VEIL use the same limit.
+func Unsupported(checked *cel.Ast) []string { return unsupported(checked.NativeRep()) }
+
 func unsupported(a *ast.AST) []string {
 	bad := map[string]bool{}
 	ast.PreOrderVisit(a.Expr(), ast.NewExprVisitor(func(e ast.Expr) {

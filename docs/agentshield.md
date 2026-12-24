@@ -140,7 +140,12 @@ effect = "ask"
 [risk]
 ask_above  = 50
 deny_above = 85
+# [risk.weights] caps what each factor adds: denied, findings, first_use,
+# rate and untrusted, each 0 to 100.
 ```
+
+Without a `[risk]` section the score is left out of the decision, though
+rules can still read it.
 
 - **Permissions** are `server:tool` with `*` glob segments. `server` is the
   name the data plane gives the MCP server.
@@ -153,7 +158,15 @@ deny_above = 85
 
   A rule's effect is `deny`, `ask` or `allow`, and its `when` must be a
   bool. A rule that fails to evaluate counts as matched when its effect is
-  `deny` or `ask`, so an error can only make a decision stricter.
+  `deny` or `ask`, so an error can only make a decision stricter. A rule
+  that reads an argument or attribute that may be missing guards it:
+  `has(call.args.to) && call.args.to.endsWith(...)`.
+  Rules may call only what the data plane's own CEL rules may call, and each
+  one has a cost limit per call.
+- **Arguments** that give a key twice, nest more than 64 deep or hold more
+  than one JSON value are refused (step `bad-request`): a decoder keeps the
+  last of two equal keys and another reader may keep the first, so a rule
+  would judge one value while the server ran the other.
 
 **How a call is decided:**
 
@@ -170,7 +183,17 @@ deny_above = 85
    one is fine without asking".
 
 Every decision says which step and which rule or permission decided it, so
-the agent's error message and the audit both explain it.
+the agent's error message and the audit both explain it. The steps are
+`no-policy`, `anonymous`, `bad-token`, `bad-request`, `deny-rule`, `scope`,
+`risk-deny`, `ask-rule`, `ask-permission`, `risk-ask`, `allow-rule` and
+`allowed`. With a role's allow in one role and a role's ask in another for
+the same call, the ask wins. A role the policy does not define gives
+nothing. Until an authorization policy is active, every call is refused.
+
+`POST /v1/authz/explain` answers what a version of the policy would decide
+for a registered agent and a call, without a token and without recording
+it. The name `unknown` is reserved: `GET /v1/agents/unknown` lists calls that
+came with no token.
 
 ### Risk (`controlplane/risk`)
 
@@ -336,7 +359,7 @@ Tests use WAYNE's scripted model. A real model key is read only from
 |---|---|
 | Agent registry and keys | done |
 | Token login, issue, verify, revoke, issuer key rotation | done |
-| Authorization policy and decisions | planned |
+| Authorization policy and decisions | done |
 | Risk score | planned |
 | Approvals | planned |
 | Decision log and checkpoints | planned |

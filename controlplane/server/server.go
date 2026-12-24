@@ -50,10 +50,9 @@ type Server struct {
 	mu      sync.Mutex
 	changed chan struct{} // closed when the active policy changes
 
-	issuer *token.Issuer
-	clock  func() time.Time
-	// scopeOK says whether an agent's roles grant a scope a login asks for.
-	scopeOK func(ctx context.Context, roles []string, scope string) bool
+	issuer     *token.Issuer
+	clock      func() time.Time
+	authzCache policyCache
 }
 
 type planeCred struct {
@@ -115,6 +114,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/agent/keys", s.issuerKeys)
 	admin("POST /v1/tokens/{jti}/revoke", s.revokeToken)
 	admin("POST /v1/issuer/rotate", s.rotateIssuer)
+	admin("POST /v1/authz/policies", s.addAuthzPolicy)
+	admin("GET /v1/authz/policies", s.listAuthzPolicies)
+	admin("GET /v1/authz/policies/{version}", s.getAuthzPolicy)
+	admin("POST /v1/authz/policies/{version}/activate", s.activateAuthz)
+	admin("POST /v1/authz/explain", s.explain)
+	admin("GET /v1/agents/unknown", s.unknownCalls)
+	plane("POST /v1/plane/authorize", s.authorize)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return mux
 }

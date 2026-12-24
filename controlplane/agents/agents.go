@@ -57,6 +57,9 @@ func (a *Agent) Check() error {
 	if !ValidName(a.Name) {
 		errs = append(errs, fmt.Errorf("name %q: 1 to 64 letters, digits, dots, dashes or underscores", a.Name))
 	}
+	if a.Name == "unknown" {
+		errs = append(errs, errors.New(`name "unknown" is kept for calls from agents that are not registered`))
+	}
 	if !ValidName(a.Owner) {
 		errs = append(errs, fmt.Errorf("owner %q: 1 to 64 letters, digits, dots, dashes or underscores", a.Owner))
 	}

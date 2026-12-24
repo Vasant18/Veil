@@ -230,8 +230,11 @@ func TestScopesNeedAPolicyAndStayInsideTheRoles(t *testing.T) {
 	if code, out := s.login(t, func(r *token.LoginRequest) { r.Scopes = []string{"files:read_*"} }); code != http.StatusConflict {
 		t.Errorf("scopes with no policy: %d %s", code, out)
 	}
-	s.srv.scopeOK = func(_ context.Context, roles []string, scope string) bool {
-		return len(roles) == 1 && roles[0] == "finance-reader" && strings.HasPrefix(scope, "files:read_")
+	if code, out := call(t, s.Server, adminToken, "POST", "/v1/authz/policies?activate=1", `
+[[role]]
+name = "finance-reader"
+allow = ["files:read_*", "db:query"]`); code != http.StatusCreated {
+		t.Fatalf("%d %s", code, out)
 	}
 	tok, _ := s.token(t, func(r *token.LoginRequest) { r.Scopes = []string{"files:read_file", "files:read_*"} })
 	_, c, _ := s.srv.principal(context.Background(), tok, "laptop")
@@ -240,6 +243,9 @@ func TestScopesNeedAPolicyAndStayInsideTheRoles(t *testing.T) {
 	}
 	if code, out := s.login(t, func(r *token.LoginRequest) { r.Scopes = []string{"files:read_x", "db:drop"} }); code != http.StatusForbidden || !strings.Contains(out, "db:drop") {
 		t.Errorf("a scope beyond the roles: %d %s", code, out)
+	}
+	if code, out := s.login(t, func(r *token.LoginRequest) { r.Scopes = []string{"files:*"} }); code != http.StatusForbidden {
+		t.Errorf("a scope wider than the role's permission: %d %s", code, out)
 	}
 }
 
@@ -257,7 +263,11 @@ func TestEverythingThatCanEndATokenEndsIt(t *testing.T) {
 	tok, jti := s.token(t, nil)
 	parts := strings.Split(tok, ".")
 	sig := []byte(parts[2])
-	sig[3] ^= 1
+	if sig[3] == 'A' {
+		sig[3] = 'B'
+	} else {
+		sig[3] = 'A'
+	}
 	bad(parts[0]+"."+parts[1]+"."+string(sig), "laptop", "signature")
 	bad("garbage", "laptop", "not a token")
 	bad("", "laptop", "not a token")

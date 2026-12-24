@@ -95,11 +95,16 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, scope := range req.Scopes {
-		if s.scopeOK == nil {
+		granted, err := s.grants(ctx, agent.Roles, scope)
+		if errors.Is(err, errNoPolicy) {
 			fail(w, http.StatusConflict, "scopes cannot be granted yet: no authorization policy is active")
 			return
 		}
-		if !s.scopeOK(ctx, agent.Roles, scope) {
+		if err != nil {
+			storeError(w, err)
+			return
+		}
+		if !granted {
 			fail(w, http.StatusForbidden, fmt.Sprintf("the agent's roles do not grant %s", scope))
 			return
 		}
