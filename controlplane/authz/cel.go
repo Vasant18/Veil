@@ -3,10 +3,12 @@ package authz
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/common/types"
@@ -118,11 +120,24 @@ func (in *Input) vars() (map[string]any, error) {
 
 const maxDepth = 64
 
-// checkArgs refuses arguments that two readers could read two ways: a key
-// given twice (a decoder keeps the last, another may keep the first, so a
-// rule would judge one value and the server run another), or nesting deep
-// enough to stall one.
+// checkArgs refuses arguments that two readers could read two ways, so that
+// the value a rule judges is the value a server runs:
+//
+//   - a key given twice, by the same spelling, by an escape (`p\u0061th`), or
+//     by letters of another case (some servers match keys without regard to
+//     case, as Go's own struct decoding does);
+//   - a key that is not printable ASCII: it could be written in more than one
+//     normalization form, and tools do not need such names;
+//   - text that is not valid UTF-8, a lone surrogate escape or a NUL: decoders
+//     replace, cut or reject these differently;
+//   - nesting deep enough to stall a reader, or more than one value.
 func checkArgs(raw []byte) error {
+	if !utf8.Valid(raw) {
+		return errors.New("the text is not valid UTF-8")
+	}
+	if err := checkEscapes(raw); err != nil {
+		return err
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var walk func(depth int) error
 	walk = func(depth int) error {
@@ -146,17 +161,24 @@ func checkArgs(raw []byte) error {
 			_, err := dec.Token()
 			return err
 		}
-		seen := map[string]bool{}
+		seen := map[string]string{}
 		for dec.More() {
 			k, err := dec.Token()
 			if err != nil {
 				return err
 			}
 			key, _ := k.(string)
-			if seen[key] {
-				return fmt.Errorf("the key %q is given twice", key)
+			if err := checkKey(key); err != nil {
+				return err
 			}
-			seen[key] = true
+			folded := strings.ToLower(key)
+			if first, dup := seen[folded]; dup {
+				if first == key {
+					return fmt.Errorf("the key %q is given twice", key)
+				}
+				return fmt.Errorf("the keys %q and %q differ only in case", first, key)
+			}
+			seen[folded] = key
 			if err := walk(depth + 1); err != nil {
 				return err
 			}
@@ -168,9 +190,84 @@ func checkArgs(raw []byte) error {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return fmt.Errorf("more than one JSON value")
+		return errors.New("more than one JSON value")
 	}
 	return nil
+}
+
+func checkKey(key string) error {
+	if key == "" {
+		return errors.New("a key is empty")
+	}
+	for i := 0; i < len(key); i++ {
+		if c := key[i]; c < 0x20 || c > 0x7e {
+			return fmt.Errorf("the key %q has characters other than printable ASCII", key)
+		}
+	}
+	return nil
+}
+
+// checkEscapes finds \u escapes that do not name a character: a lone
+// surrogate, and NUL. Malformed text is left for the decoder to report.
+func checkEscapes(raw []byte) error {
+	in := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !in {
+			in = c == '"'
+			continue
+		}
+		switch c {
+		case '"':
+			in = false
+		case '\\':
+			i++
+			if i >= len(raw) || raw[i] != 'u' {
+				continue
+			}
+			r, ok := hex4(raw, i+1)
+			if !ok {
+				return nil
+			}
+			i += 4
+			switch {
+			case r == 0:
+				return errors.New("a string holds a NUL character")
+			case r >= 0xD800 && r < 0xDC00:
+				lo, ok := uint16(0), false
+				if i+6 < len(raw) && raw[i+1] == '\\' && raw[i+2] == 'u' {
+					lo, ok = hex4(raw, i+3)
+				}
+				if !ok || lo < 0xDC00 || lo > 0xDFFF {
+					return errors.New("a string holds half of a surrogate pair")
+				}
+				i += 6
+			case r >= 0xDC00 && r <= 0xDFFF:
+				return errors.New("a string holds half of a surrogate pair")
+			}
+		}
+	}
+	return nil
+}
+
+func hex4(b []byte, at int) (uint16, bool) {
+	if at+4 > len(b) {
+		return 0, false
+	}
+	var v uint16
+	for _, c := range b[at : at+4] {
+		switch {
+		case c >= '0' && c <= '9':
+			v = v<<4 | uint16(c-'0')
+		case c >= 'a' && c <= 'f':
+			v = v<<4 | uint16(c-'a'+10)
+		case c >= 'A' && c <= 'F':
+			v = v<<4 | uint16(c-'A'+10)
+		default:
+			return 0, false
+		}
+	}
+	return v, true
 }
 
 // numbers turns JSON numbers into what the data plane's rules make of them:

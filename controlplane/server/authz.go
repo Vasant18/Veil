@@ -100,6 +100,9 @@ func (s *Server) addAuthzPolicy(w http.ResponseWriter, r *http.Request) {
 		storeError(w, err)
 		return
 	}
+	if !s.recorded(w, r, "authz.add", map[string]any{"version": version, "hash": hash, "note": r.URL.Query().Get("note")}) {
+		return
+	}
 	activated := r.URL.Query().Get("activate") == "1"
 	if activated {
 		if err := s.store.ActivateAuthz(r.Context(), version); err != nil {
@@ -107,6 +110,9 @@ func (s *Server) addAuthzPolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.authzCache.clear()
+		if !s.recorded(w, r, "authz.activate", map[string]any{"version": version, "hash": hash}) {
+			return
+		}
 	}
 	reply(w, http.StatusCreated, map[string]any{"version": version, "hash": hash, "active": activated})
 }
@@ -159,6 +165,9 @@ func (s *Server) activateAuthz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.authzCache.clear()
+	if !s.recorded(w, r, "authz.activate", map[string]any{"version": p.Version, "hash": p.Hash}) {
+		return
+	}
 	reply(w, http.StatusOK, map[string]any{"version": p.Version, "hash": p.Hash, "active": true})
 }
 
@@ -190,41 +199,57 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		b.Args = json.RawMessage("{}")
 	}
 	ctx, plane := r.Context(), plane(r)
-	ans, err := s.decide(ctx, plane, b)
+	ans, body, err := s.decide(ctx, plane, b)
 	if err != nil {
 		storeError(w, err)
+		return
+	}
+	// The decision is written down before the data plane hears of it.
+	if err := s.record(ctx, "decision", body); err != nil {
+		log.Printf("veilcp: recording a decision: %v", err)
+		fail(w, http.StatusInternalServerError, "the decision could not be recorded; see the control plane's log")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	reply(w, http.StatusOK, ans)
 }
 
-func (s *Server) decide(ctx context.Context, plane string, b authorizeBody) (Answer, error) {
+func (s *Server) decide(ctx context.Context, plane string, b authorizeBody) (Answer, decisionBody, error) {
+	body := decisionBody{Plane: plane, Server: authz.Clean(b.Server), Tool: authz.Clean(b.Tool), ArgsSHA256: argsHash(b.Args)}
+	if s.recordArgs {
+		body.Args = redactArgs(b.Args)
+	}
+	finish := func(a Answer) (Answer, decisionBody, error) {
+		body.Decision, body.Step, body.Rule, body.Permission, body.Reason, body.Failed = a.Effect, a.Step, a.Rule, a.Permission, a.Reason, a.Failed
+		return a, body, nil
+	}
 	policy, _, err := s.activeAuthz(ctx)
 	if errors.Is(err, errNoPolicy) {
-		return Answer{Decision: authz.Refuse(authz.StepNoPolicy, "no authorization policy is active, so every call is refused")}, nil
+		return finish(Answer{Decision: authz.Refuse(authz.StepNoPolicy, "no authorization policy is active, so every call is refused")})
 	}
 	if err != nil {
-		return Answer{}, err
+		return Answer{}, body, err
 	}
 	if b.Token == "" {
 		if err := s.store.NoteUnknown(ctx, plane, b.Server, b.Tool, s.now()); err != nil {
-			return Answer{}, err
+			return Answer{}, body, err
 		}
-		return Answer{Decision: policy.ForAnonymous()}, nil
+		return finish(Answer{Decision: policy.ForAnonymous()})
 	}
 	agent, claims, err := s.principal(ctx, b.Token, plane)
 	var refusal tokenRefusal
 	if errors.As(err, &refusal) {
-		return Answer{Decision: authz.Refuse(authz.StepBadToken, string(refusal))}, nil
+		return finish(Answer{Decision: authz.Refuse(authz.StepBadToken, string(refusal))})
 	}
 	if err != nil {
-		return Answer{}, err
+		return Answer{}, body, err
 	}
+	body.Agent, body.JTI, body.Scopes, body.Iat, body.Exp = agent.Name, claims.JTI, claims.Scopes, claims.Iat, claims.Exp
 	d := policy.Decide(authz.Input{
 		Agent: agent, Claims: claims, Plane: plane, Server: b.Server, Tool: b.Tool, Args: b.Args, Now: s.now(),
 	})
-	return Answer{Decision: d, Agent: agent.Name}, nil
+	a, bd, _ := finish(Answer{Decision: d, Agent: agent.Name})
+	return a, bd, nil
 }
 
 // explain says what the active policy, or a version of it, would decide for

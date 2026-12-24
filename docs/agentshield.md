@@ -237,16 +237,51 @@ arguments.
 ### Decision log (`controlplane/decisions`)
 
 Every decision, approval and identity change is a record in a hash chain:
-`seq`, `prev`, `time`, `kind`, body, `hash`.
+`seq`, `prev`, `time_ms`, `kind`, `body`, `hash`. The body is JSON text, kept
+as the exact bytes that were hashed, and the hash covers the number, the link,
+the time, the kind and the body, so no part can change alone.
 
-- Every 100 records, or every minute, the control plane signs a
-  **checkpoint** (seq, head hash, time) with its issuer key.
-- `veilctl decisions verify` walks the chain and checks every link and every
-  checkpoint signature.
-- Admin export: `GET /v1/decisions?from=`.
-- Checkpoints can be anchored outside the control plane the same way Rewind
-  anchors its records, so even the control plane's own database cannot be
-  rewritten without it showing.
+| Kind | Written when |
+|---|---|
+| `decision` | a data plane asks about a call; written before the answer is sent, and the answer is an error if it cannot be |
+| `agent.add`, `agent.update`, `agent.status`, `agent.key.add`, `agent.key.remove` | the registry changes |
+| `token.issue`, `token.revoke`, `issuer.rotate` | a login succeeds, a token is ended, the issuer key changes |
+| `authz.add`, `authz.activate` | an authorization policy is stored or made active |
+
+A refused login is not logged: anyone can send one, and the log must not be
+something a stranger can fill. An admin change that cannot be logged is
+reported as an error, though it was made.
+
+A decision entry holds the plane, the agent, the server and tool, the SHA-256
+of the arguments in a canonical form (keys in order, no spacing, so the same
+call spelled two ways hashes alike), the answer and the step that gave it, the
+token's id, scopes and times, and the risk score. The arguments themselves are
+kept only when veilcp runs with `-record-args`, and then redacted: values
+under names that look like secrets (`password`, `token`, `api_key`, …) are
+replaced and long strings cut.
+
+- Every 100 entries, and every minute when the head has moved, the control
+  plane signs a **checkpoint** (number, head hash, time) with its issuer key,
+  under a domain of its own.
+- `decisions.Verify` checks every hash and link, and every checkpoint against
+  the entries it names. It finds an entry changed or removed, a chain rewritten
+  and re-linked from some point (a checkpoint signed before the rewrite no
+  longer matches), a log cut short (a checkpoint names an entry that is not
+  there), and a checkpoint not made by an issuer key. What it cannot find is a
+  rewrite of entries after the newest checkpoint, which stays open for up to a
+  minute. The issuer keys come from `GET /v1/agent/keys`, which lists retired
+  ones too.
+- `GET /v1/decisions?from=`, `GET /v1/decisions/checkpoints` and
+  `POST /v1/decisions/checkpoint` (sign one now) are the admin's.
+- `POST /v1/authz/dryrun?since_ms=` takes a candidate policy and replays the
+  logged decisions against it, with each agent as it is now and each call's own
+  time, token scopes and risk. It reports how many decisions would change and
+  from what to what. A decision it cannot replay is counted and said so: a call
+  whose rules read arguments when the log did not keep them, a call by an agent
+  that was since removed. It does not guess.
+- Checkpoints are not yet anchored outside the control plane the way Rewind's
+  records are, so someone who holds both the database and the issuer key file
+  can still rewrite the log.
 
 ### Data plane enforcement (`dataplane/src/shield.rs`)
 
@@ -326,8 +361,19 @@ Tests use WAYNE's scripted model. A real model key is read only from
 - **CEL** is compiled with the same allowlist of functions the existing
   rules use, with a cost limit, so a rule cannot run away.
 - **Arguments** reach the control plane whole, so attribute rules can read
-  them. The decision log keeps their SHA-256 and a redacted copy by default
-  (`record_args`), not the raw values.
+  them. The decision log keeps their SHA-256, and a redacted copy only with
+  `-record-args`, never the raw values.
+- **One reading of the arguments.** A rule must judge the value the server
+  will run. The control plane refuses (a deny at step `bad-request` that names
+  the problem) arguments that two readers could read two ways: a key given
+  twice (spelled alike, by an escape such as `p\u0061th`, or in another case,
+  since some servers match keys without regard to case), a key that is not
+  printable ASCII (it could be written in more than one normalization form),
+  text that is not valid UTF-8, a lone surrogate escape, a NUL, more than 64
+  levels of nesting, or more than one JSON value. With AgentShield on, the
+  data plane also forwards to the MCP server the same re-encoded arguments
+  that it sent for the decision, never the agent's raw bytes, so what was
+  judged and what is run are one tree.
 - **Approval binding:** the hash of the exact arguments, single use, and
   expiry. An approval for one call cannot be spent on another.
 - **Time:** token lifetimes, approvals and risk windows use the control
@@ -360,9 +406,9 @@ Tests use WAYNE's scripted model. A real model key is read only from
 | Agent registry and keys | done |
 | Token login, issue, verify, revoke, issuer key rotation | done |
 | Authorization policy and decisions | done |
+| Decision log and checkpoints | done |
 | Risk score | planned |
 | Approvals | planned |
-| Decision log and checkpoints | planned |
 | Data plane enforcement (wrap and HTTP) | planned |
 | veilctl commands | planned |
 | Policy assistant | planned |

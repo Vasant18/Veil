@@ -53,6 +53,7 @@ type Server struct {
 	issuer     *token.Issuer
 	clock      func() time.Time
 	authzCache policyCache
+	recordArgs bool
 }
 
 type planeCred struct {
@@ -121,6 +122,10 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /v1/authz/explain", s.explain)
 	admin("GET /v1/agents/unknown", s.unknownCalls)
 	plane("POST /v1/plane/authorize", s.authorize)
+	admin("GET /v1/decisions", s.listDecisions)
+	admin("GET /v1/decisions/checkpoints", s.listCheckpoints)
+	admin("POST /v1/decisions/checkpoint", s.forceCheckpoint)
+	admin("POST /v1/authz/dryrun", s.dryrunAuthz)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return mux
 }

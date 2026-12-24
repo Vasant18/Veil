@@ -118,7 +118,7 @@ func (p *Policy) Decide(in Input) Decision {
 		}
 	}
 	done := func(d Decision) Decision { d.Failed = failed; return d }
-	call := safe(in.Server) + ":" + safe(in.Tool)
+	call := Clean(in.Server) + ":" + Clean(in.Tool)
 
 	if denyRule != "" {
 		return done(Decision{Effect: Deny, Step: StepDenyRule, Rule: denyRule, Reason: fmt.Sprintf("the rule %s denies this call", denyRule)})
@@ -129,7 +129,7 @@ func (p *Policy) Decide(in Input) Decision {
 		return done(Decision{Effect: Deny, Step: StepScope, Reason: p.noRole(in.Agent, call)})
 	}
 	if in.Claims != nil && len(in.Claims.Scopes) > 0 && !scopesInclude(in.Claims.Scopes, in.Server, in.Tool) {
-		return done(Decision{Effect: Deny, Step: StepScope, Reason: fmt.Sprintf("the token's scopes (%s) do not include %s", safe(strings.Join(in.Claims.Scopes, ", ")), call)})
+		return done(Decision{Effect: Deny, Step: StepScope, Reason: fmt.Sprintf("the token's scopes (%s) do not include %s", Clean(strings.Join(in.Claims.Scopes, ", ")), call)})
 	}
 
 	if l := p.Risk; l != nil && l.DenyAbove != nil && in.Risk.Score >= *l.DenyAbove {
@@ -190,9 +190,9 @@ func (p *Policy) noRole(a *agents.Agent, call string) string {
 	return fmt.Sprintf("no role of %s (%s) allows %s", a.Name, strings.Join(defined, ", "), call)
 }
 
-// safe drops control characters from text a caller supplied before it goes
+// Clean drops control characters from text a caller supplied before it goes
 // into a reason that an agent, a log or a terminal will show.
-func safe(s string) string {
+func Clean(s string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return -1

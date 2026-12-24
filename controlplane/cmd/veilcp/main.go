@@ -38,6 +38,7 @@ func main() {
 	key := flag.String("tls-key", "", "TLS key file")
 	keep := flag.Duration("keep-audit", 30*24*time.Hour, "how long audit lines are kept")
 	planesFile := flag.String("planes", "planes.txt", "the data planes, one a line: name and token")
+	recordArgs := flag.Bool("record-args", false, "keep each call's arguments in the decision log, redacted, so a policy can be replayed against them; the log keeps only their hash otherwise")
 	issuerKey := flag.String("issuer-key", "", "the file that holds the keys that sign agent tokens, made if missing; without it agent tokens are off")
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
@@ -64,7 +65,10 @@ func main() {
 			log.Fatal(err)
 		}
 		srv.SetIssuer(iss)
+		srv.SetRecordArgs(*recordArgs)
 		log.Printf("agent tokens on, signed with the keys in %s", *issuerKey)
+	} else if *recordArgs {
+		log.Fatal("-record-args needs -issuer-key: there is no decision log without it")
 	}
 	tls := *cert != "" && *key != ""
 	if host, _, err := net.SplitHostPort(*listen); err == nil && !tls {
@@ -75,6 +79,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go srv.Run(ctx)
 	go func() {
 		for {
 			if err := srv.Tidy(); err != nil {

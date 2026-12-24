@@ -46,6 +46,13 @@ func (s *Server) addAgent(w http.ResponseWriter, r *http.Request) {
 		storeError(w, err)
 		return
 	}
+	kids := make([]string, 0, len(pubs))
+	for _, pub := range pubs {
+		kids = append(kids, agents.KeyID(pub))
+	}
+	if !s.recorded(w, r, "agent.add", map[string]any{"agent": a.Name, "owner": a.Owner, "roles": a.Roles, "attrs": a.Attrs, "keys": kids}) {
+		return
+	}
 	s.getAgentStatus(w, r, a.Name, http.StatusCreated)
 }
 
@@ -96,6 +103,9 @@ func (s *Server) updateAgent(w http.ResponseWriter, r *http.Request) {
 		storeError(w, err)
 		return
 	}
+	if !s.recorded(w, r, "agent.update", map[string]any{"agent": name, "owner": a.Owner, "roles": a.Roles, "attrs": a.Attrs}) {
+		return
+	}
 	s.getAgentStatus(w, r, name, http.StatusOK)
 }
 
@@ -104,6 +114,9 @@ func (s *Server) setAgentStatus(status string) http.HandlerFunc {
 		name := r.PathValue("name")
 		if err := s.store.SetAgentStatus(r.Context(), name, status); err != nil {
 			storeError(w, err)
+			return
+		}
+		if !s.recorded(w, r, "agent.status", map[string]any{"agent": name, "status": status}) {
 			return
 		}
 		s.getAgentStatus(w, r, name, http.StatusOK)
@@ -128,6 +141,9 @@ func (s *Server) addAgentKey(w http.ResponseWriter, r *http.Request) {
 		storeError(w, err)
 		return
 	}
+	if !s.recorded(w, r, "agent.key.add", map[string]any{"agent": name, "kid": kid}) {
+		return
+	}
 	reply(w, http.StatusCreated, map[string]string{"agent": name, "kid": kid})
 }
 
@@ -135,6 +151,9 @@ func (s *Server) removeAgentKey(w http.ResponseWriter, r *http.Request) {
 	name, kid := r.PathValue("name"), r.PathValue("kid")
 	if err := s.store.RemoveAgentKey(r.Context(), name, kid); err != nil {
 		storeError(w, err)
+		return
+	}
+	if !s.recorded(w, r, "agent.key.remove", map[string]any{"agent": name, "kid": kid}) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

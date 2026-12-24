@@ -551,6 +551,67 @@ effect = "deny"
 	}
 }
 
+// Each of these could be read two ways by a rule's parser and a server's. The
+// answer must be a deny that says what is wrong, never an error that reads as
+// "the rule did not match".
+func TestAmbiguousArgumentsAreDeniedAndSaySo(t *testing.T) {
+	p := mustParse(t, `
+[[role]]
+name = "r"
+allow = ["files:*"]
+[[rule]]
+name = "no-etc"
+when = 'has(call.args.path) && call.args.path.startsWith("/etc")'
+effect = "deny"
+`)
+	a := &agents.Agent{Name: "x", Owner: "o", Roles: []string{"r"}}
+	for name, c := range map[string]struct{ args, why string }{
+		"an exact duplicate":              {`{"path":"src/ok","path":"/etc/hosts"}`, "given twice"},
+		"a duplicate by escape":           {`{"path":"src/ok","p\u0061th":"/etc/hosts"}`, "given twice"},
+		"a duplicate by another case":     {`{"path":"src/ok","PATH":"/etc/hosts"}`, "differ only in case"},
+		"a duplicate by mixed case":       {`{"pAtH":"src/ok","Path":"/etc/hosts"}`, "differ only in case"},
+		"a case duplicate in a list":      {`{"xs":[{"k":1,"K":2}]}`, "differ only in case"},
+		"a case duplicate by escape":      {`{"path":"a","\u0050ATH":"/etc/hosts"}`, "differ only in case"},
+		"invalid UTF-8 in a value":        {"{\"path\":\"src/\xff\"}", "not valid UTF-8"},
+		"invalid UTF-8 in a key":          {"{\"pa\xfeth\":\"x\"}", "not valid UTF-8"},
+		"a truncated UTF-8 sequence":      {"{\"path\":\"\xe2\x82\"}", "not valid UTF-8"},
+		"a lone high surrogate":           {`{"path":"a\ud800b"}`, "half of a surrogate pair"},
+		"a lone low surrogate":            {`{"path":"a\udc00b"}`, "half of a surrogate pair"},
+		"a high surrogate then not a low": {`{"path":"\ud83d\u0041"}`, "half of a surrogate pair"},
+		"a surrogate in a key":            {`{"pa\ud800th":"x"}`, "half of a surrogate pair"},
+		"a NUL escape in a value":         {`{"path":"/etc/hosts\u0000.txt"}`, "NUL"},
+		"a NUL escape in a key":           {`{"pa\u0000th":"x"}`, "NUL"},
+		"a precomposed non-ASCII key":     {"{\"caf\u00e9\":1}", "other than printable ASCII"},
+		"a decomposed non-ASCII key":      {"{\"cafe\u0301\":1}", "other than printable ASCII"},
+		"a non-ASCII key by escape":       {`{"caf\u00e9":1}`, "other than printable ASCII"},
+		"a control character in a key":    {`{"a\nb":1}`, "other than printable ASCII"},
+		"an empty key":                    {`{"":1}`, "key is empty"},
+		"a DEL in a key":                  {`{"a\u007fb":1}`, "other than printable ASCII"},
+		"a Kelvin sign for a K":           {"{\"k\":1,\"\u212a\":2}", "other than printable ASCII"},
+	} {
+		d := p.Decide(call(a, "files", "read", c.args))
+		if d.Effect != Deny || d.Step != StepBadRequest || !strings.Contains(d.Reason, c.why) {
+			t.Errorf("%s: %+v", name, d)
+		}
+	}
+	// Valid text that looks alike is let through, and judged by its value.
+	for name, args := range map[string]string{
+		"a pair of surrogates":    `{"path":"\ud83d\ude00"}`,
+		"non-ASCII text in value": "{\"path\":\"caf\u00e9 \u212a\"}",
+		"the same key apart":      `{"a":{"path":1},"b":{"PATH":2}}`,
+		"digits and punctuation":  `{"a-b_c.d":1,"A-B_C.E":2}`,
+		"an escaped quote":        `{"path":"a\"b"}`,
+		"an escaped backslash u":  `{"path":"\\u0000"}`,
+	} {
+		if d := p.Decide(call(a, "files", "read", args)); d.Effect != Allow {
+			t.Errorf("%s: %+v", name, d)
+		}
+	}
+	if d := p.Decide(call(a, "files", "read", `{"path":"/etc/hosts"}`)); d.Rule != "no-etc" {
+		t.Errorf("%+v", d)
+	}
+}
+
 func TestReasonsDoNotCarryControlCharacters(t *testing.T) {
 	p := mustParse(t, example)
 	d := p.Decide(call(finance(), "files", "evil\x1b[2J\x07", `{}`))

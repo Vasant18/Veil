@@ -117,6 +117,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		storeError(w, err)
 		return
 	}
+	if !s.recorded(w, r, "token.issue", map[string]any{"agent": agent.Name, "jti": c.JTI, "scopes": c.Scopes, "aud": c.Aud, "iat": c.Iat, "exp": c.Exp, "login_key": c.LoginKey}) {
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	reply(w, http.StatusOK, map[string]any{"token": tok, "jti": c.JTI, "expires_ms": c.Exp * 1000})
 }
@@ -130,13 +133,16 @@ func (s *Server) issuerKeys(w http.ResponseWriter, _ *http.Request) {
 	reply(w, http.StatusOK, s.issuer.Public())
 }
 
-func (s *Server) rotateIssuer(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) rotateIssuer(w http.ResponseWriter, r *http.Request) {
 	if !s.needIssuer(w) {
 		return
 	}
 	kid, err := s.issuer.Rotate(s.now())
 	if err != nil {
 		storeError(w, err)
+		return
+	}
+	if !s.recorded(w, r, "issuer.rotate", map[string]string{"kid": kid}) {
 		return
 	}
 	reply(w, http.StatusOK, map[string]string{"kid": kid})
@@ -153,6 +159,9 @@ func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
 	if err := s.store.RevokeToken(r.Context(), jti, now, now.Add(token.MaxTTL+token.LoginWindow)); err != nil {
 		storeError(w, err)
+		return
+	}
+	if !s.recorded(w, r, "token.revoke", map[string]string{"jti": jti}) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

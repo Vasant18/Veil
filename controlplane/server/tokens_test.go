@@ -24,6 +24,7 @@ type shield struct {
 	*httptest.Server
 	srv   *Server
 	st    *store.Store
+	db    string
 	mu    sync.Mutex
 	now   time.Time
 	priv  ed25519.PrivateKey
@@ -42,7 +43,8 @@ func (s *shield) advance(d time.Duration) {
 // and one registered agent, finance-agent.
 func startShield(t *testing.T) *shield {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "cp.db"))
+	dbPath := filepath.Join(t.TempDir(), "cp.db")
+	st, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +52,7 @@ func startShield(t *testing.T) *shield {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sh := &shield{srv: srv, st: st, now: epoch, agent: "finance-agent"}
+	sh := &shield{srv: srv, st: st, db: dbPath, now: epoch, agent: "finance-agent"}
 	srv.clock = sh.clockNow
 	iss, err := token.NewIssuer(epoch)
 	if err != nil {
