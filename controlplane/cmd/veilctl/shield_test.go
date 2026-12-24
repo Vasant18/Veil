@@ -5,9 +5,12 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Vasant18/veil/controlplane/agents"
+	"github.com/Vasant18/veil/controlplane/decisions"
 	"github.com/Vasant18/veil/controlplane/server"
 	"github.com/Vasant18/veil/controlplane/store"
 	"github.com/Vasant18/veil/controlplane/token"
@@ -72,7 +76,26 @@ func start(t *testing.T) *env {
 	t.Setenv("VEILCTL_URL", ts.URL)
 	t.Setenv("VEILCTL_TOKEN", admin)
 	t.Setenv("VEILCTL_APPROVER_TOKEN", "")
+	t.Setenv("VEILCTL_STATE", filepath.Join(dir, "state"))
+	t.Setenv("VEILCTL_ISSUER_KEYS", "")
 	return &env{url: ts.URL, dir: dir, db: db}
+}
+
+// pin trusts the issuer keys the control plane serves, as an operator who had
+// compared them would.
+func (e *env) pin(t *testing.T) []string {
+	t.Helper()
+	var ids []string
+	for _, l := range strings.Split(mustCtl(t, "issuer", "pin"), "\n") {
+		if strings.HasPrefix(l, "  ") && !strings.Contains(l, "veilctl") {
+			ids = append(ids, strings.TrimSpace(l))
+		}
+	}
+	if len(ids) == 0 {
+		t.Fatal("no issuer keys to pin")
+	}
+	mustCtl(t, "issuer", "pin", "-confirm", strings.Join(ids, ","))
+	return ids
 }
 
 func ctl(t *testing.T, args ...string) (string, error) {
@@ -353,6 +376,7 @@ func TestTheDecisionLogIsListedVerifiedAndTamperingShows(t *testing.T) {
 	if out := mustCtl(t, "decisions", "checkpoint"); !strings.Contains(out, "already has a checkpoint") {
 		t.Errorf("%s", out)
 	}
+	e.pin(t)
 	if out := mustCtl(t, "decisions", "verify"); !strings.Contains(out, "records and 1 checkpoints verify") {
 		t.Errorf("%s", out)
 	}
@@ -497,5 +521,312 @@ func TestWhatAControlPlaneSendsIsCleanedForTheTerminal(t *testing.T) {
 		if !strings.Contains(out, "?") {
 			t.Errorf("veilctl %s: nothing was marked as cleaned: %q", strings.Join(args, " "), out)
 		}
+	}
+}
+
+func TestTheLogIsCheckedAgainstKeysPinnedHereAndNotAgainstTheOnesTheServerOffers(t *testing.T) {
+	e := start(t)
+	key := e.registered(t)
+	tok := strings.TrimSpace(mustCtl(t, "agent", "token", "-agent", "finance-agent", "-key", key))
+	e.authorize(t, tok, "files", "read_file", `{}`)
+	mustCtl(t, "decisions", "checkpoint")
+
+	// Nothing pinned: no verdict, and the way to one is said.
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "no issuer key is pinned") {
+		t.Errorf("verify with nothing pinned: %v", err)
+	}
+	// Showing the keys pins nothing; naming a key the server does not serve pins nothing.
+	out := mustCtl(t, "issuer", "pin")
+	if !strings.Contains(out, "-confirm") {
+		t.Errorf("%s", out)
+	}
+	if _, err := ctl(t, "decisions", "verify"); err == nil {
+		t.Error("looking at the keys pinned them")
+	}
+	if _, err := ctl(t, "issuer", "pin", "-confirm", "0000000000000000"); err == nil || !strings.Contains(err.Error(), "does not serve") {
+		t.Errorf("%v", err)
+	}
+	ids := e.pin(t)
+	path := filepath.Join(os.Getenv("VEILCTL_STATE"), "issuer-keys")
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("%v %v", err, info)
+	}
+	if out := mustCtl(t, "decisions", "verify"); !strings.Contains(out, "verify") {
+		t.Errorf("%s", out)
+	}
+
+	// Another control plane, whose log is perfectly good and whose keys are its
+	// own, is not this one: pinned keys are what is trusted.
+	other := start(t)
+	other.registered(t)
+	mustCtl(t, "decisions", "checkpoint")
+	t.Setenv("VEILCTL_STATE", filepath.Join(e.dir, "state"))
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "not pinned here") {
+		t.Errorf("a control plane serving keys of its own verified: %v", err)
+	}
+	// One that serves the pinned key's id with a key of its own.
+	forged := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode([]map[string]any{{"kid": ids[0], "public": base64.StdEncoding.EncodeToString(make([]byte, 32))}})
+	}))
+	defer forged.Close()
+	t.Setenv("VEILCTL_URL", forged.URL)
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "different public key") {
+		t.Errorf("%v", err)
+	}
+	t.Setenv("VEILCTL_URL", e.url)
+
+	// A rotation adds a key that has to be pinned on purpose.
+	mustCtl(t, "issuer", "rotate")
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "not pinned here") {
+		t.Errorf("a rotated key was trusted unasked: %v", err)
+	}
+	e.pin(t)
+	mustCtl(t, "decisions", "verify")
+}
+
+func TestALogMustExtendTheNewestCheckpointThisMachineHasSeen(t *testing.T) {
+	e := start(t)
+	key := e.registered(t)
+	tok := strings.TrimSpace(mustCtl(t, "agent", "token", "-agent", "finance-agent", "-key", key))
+	e.pin(t)
+
+	// A log with no checkpoint is said to be unanchored, loudly.
+	if out := mustCtl(t, "decisions", "verify"); !strings.Contains(out, "WARNING") {
+		t.Errorf("%s", out)
+	}
+	state := filepath.Join(os.Getenv("VEILCTL_STATE"), "last-checkpoint.json")
+	if _, err := os.Stat(state); err == nil {
+		t.Error("a verification with no checkpoint remembered one")
+	}
+	e.authorize(t, tok, "files", "read_file", `{}`)
+	mustCtl(t, "decisions", "checkpoint")
+	mustCtl(t, "decisions", "verify")
+	raw, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept seen
+	if json.Unmarshal(raw, &kept) != nil || kept.Seq < 2 || kept.Head == "" {
+		t.Fatalf("%s", raw)
+	}
+	if info, _ := os.Stat(state); info.Mode().Perm() != 0o600 {
+		t.Errorf("%v", info.Mode())
+	}
+	e.authorize(t, tok, "files", "read_file", `{}`)
+	mustCtl(t, "decisions", "checkpoint")
+	mustCtl(t, "decisions", "verify")
+	raw, _ = os.ReadFile(state)
+	var newer seen
+	json.Unmarshal(raw, &newer)
+	if newer.Seq <= kept.Seq {
+		t.Errorf("the newest checkpoint was not kept: %d then %d", kept.Seq, newer.Seq)
+	}
+
+	// This machine has seen a later checkpoint than the log has: it was cut back.
+	os.WriteFile(state, []byte(fmt.Sprintf(`{"seq":%d,"head":%q}`, newer.Seq+50, newer.Head)), 0o600)
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "cut back") {
+		t.Errorf("%v", err)
+	}
+	// It has seen another record at that place: the log was rewritten.
+	os.WriteFile(state, []byte(fmt.Sprintf(`{"seq":%d,"head":"deadbeef"}`, newer.Seq)), 0o600)
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "rewritten") {
+		t.Errorf("%v", err)
+	}
+	// And it never moves back: a failed verification keeps what it had.
+	if raw, _ := os.ReadFile(state); !strings.Contains(string(raw), "deadbeef") {
+		t.Error("a failed verification changed what was kept")
+	}
+	// A damaged record of it is said, not ignored.
+	os.WriteFile(state, []byte("garbage"), 0o600)
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "move it away") {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestExtendsSaysWhatIsWrong(t *testing.T) {
+	recs := []decisions.Record{{Seq: 1, Hash: "a"}, {Seq: 2, Hash: "b"}, {Seq: 3, Hash: "c"}}
+	cps := func(seqs ...int64) []decisions.Checkpoint {
+		var out []decisions.Checkpoint
+		for _, s := range seqs {
+			out = append(out, decisions.Checkpoint{Seq: s})
+		}
+		return out
+	}
+	for name, c := range map[string]struct {
+		prev seen
+		recs []decisions.Record
+		cps  []decisions.Checkpoint
+		want string
+	}{
+		"fine":                   {seen{2, "b"}, recs, cps(2, 3), ""},
+		"the same checkpoint":    {seen{3, "c"}, recs, cps(3), ""},
+		"none returned":          {seen{2, "b"}, recs, nil, "no checkpoints"},
+		"the newest is older":    {seen{3, "c"}, recs, cps(2), "cut back"},
+		"another record there":   {seen{2, "x"}, recs, cps(3), "rewritten"},
+		"the record is gone":     {seen{9, "x"}, recs, cps(9), "no longer holds"},
+		"the log ends before it": {seen{3, "c"}, recs[:2], cps(3), "no longer holds"},
+	} {
+		err := extends(c.prev, c.recs, c.cps)
+		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Whatever the control plane puts in any field, in an answer or in an error,
+// is kept from the terminal and from making lines of its own. The proxy
+// rewrites every string the real control plane answers with (keys as well as
+// values), so a field added later is covered without being listed here.
+func TestNothingTheControlPlaneSaysReachesTheTerminalRaw(t *testing.T) {
+	const evil = "\x1b[2J\x1b]0;x\x07\r\u202e\u2066\u200b\u0085\u2028\nFORGED-LINE"
+	e := start(t)
+	key := e.registered(t)
+	tok := strings.TrimSpace(mustCtl(t, "agent", "token", "-agent", "finance-agent", "-key", key))
+	e.authorize(t, tok, "files", "read_file", `{}`)
+	e.authorize(t, "", "files", "read_file", `{}`)
+	var ids []string
+	for i := 0; i < 3; i++ {
+		a := e.authorize(t, tok, "mail", "send_email", fmt.Sprintf(`{"to":"x%d@other.com"}`, i))
+		ids = append(ids, a["approval"].(string))
+	}
+	mustCtl(t, "decisions", "checkpoint")
+	e.pin(t)
+	mustCtl(t, "decisions", "verify")
+	t.Setenv("VEILCTL_APPROVER_TOKEN", carol)
+	policyFile := e.file(t, "again.toml", basePolicy)
+	var jti string
+	raw, _ := base64.RawURLEncoding.DecodeString(strings.Split(tok, ".")[1])
+	var cl struct{ JTI string }
+	json.Unmarshal(raw, &cl)
+	jti = cl.JTI
+
+	hostile := func(mode string) *httptest.Server {
+		target, _ := url.Parse(e.url)
+		p := httputil.NewSingleHostReverseProxy(target)
+		p.ModifyResponse = func(r *http.Response) error {
+			body, _ := io.ReadAll(r.Body)
+			r.Body.Close()
+			var out []byte
+			switch mode {
+			case "answers":
+				var v any
+				if json.Unmarshal(body, &v) != nil {
+					out = body
+				} else {
+					out, _ = json.Marshal(taint(v, evil))
+				}
+			case "errors":
+				r.StatusCode, r.Status = 500, "500 "+evil
+				out, _ = json.Marshal(map[string]string{"error": evil})
+			case "errors without a message":
+				r.StatusCode, r.Status = 502, "502 "+evil
+				out = []byte("not json")
+			}
+			r.Body = io.NopCloser(bytes.NewReader(out))
+			r.ContentLength = int64(len(out))
+			r.Header.Set("Content-Length", fmt.Sprint(len(out)))
+			r.Header.Set("Content-Type", "application/json")
+			return nil
+		}
+		return httptest.NewServer(p)
+	}
+
+	cmds := [][]string{
+		{"agent", "list"}, {"agent", "show", "finance-agent"}, {"agent", "unknown"}, {"agent", "risk", "finance-agent"},
+		{"approvals"}, {"approvals", "-status", "approved"}, {"approvals", "-status", "denied"},
+		{"authz", "list"}, {"authz", "show"}, {"authz", "show", "1"},
+		{"authz", "explain", "-agent", "finance-agent", "-server", "mail", "-tool", "send_email", "-args", `{"to":"x@other.com"}`},
+		{"authz", "dryrun", policyFile},
+		{"decisions", "list"}, {"decisions", "list", "-from", "1", "-limit", "50"}, {"decisions", "verify"}, {"decisions", "checkpoint"},
+		{"audit", "claimed"}, {"issuer", "keys"}, {"issuer", "pin"}, {"issuer", "rotate"},
+		{"planes"}, {"policy", "list"},
+		{"agent", "token", "-agent", "finance-agent", "-key", key},
+		{"approve", ids[0], "-note", "ok"}, {"deny", ids[1], "-note", "no"}, {"token", "revoke", jti},
+	}
+	bad := func(r rune) bool { return r != '\n' && r != '\t' && unsafe(r) }
+	for _, mode := range []string{"answers", "errors", "errors without a message"} {
+		ts := hostile(mode)
+		t.Setenv("VEILCTL_URL", ts.URL)
+		for _, args := range cmds {
+			var buf bytes.Buffer
+			err := run(args, &buf)
+			shown := buf.String()
+			if err != nil {
+				shown += "\n" + err.Error()
+			}
+			if i := strings.IndexFunc(shown, bad); i >= 0 {
+				t.Errorf("%s: veilctl %s printed U+%04X:\n%q", mode, strings.Join(args, " "), []rune(shown[i:])[0], shown)
+			}
+			// A policy is a document with lines of its own; nothing else is.
+			if args[0] == "authz" && args[1] == "show" {
+				continue
+			}
+			for _, l := range strings.Split(shown, "\n") {
+				if strings.HasPrefix(strings.TrimSpace(l), "FORGED-LINE") {
+					t.Errorf("%s: veilctl %s let the control plane start a line:\n%q", mode, strings.Join(args, " "), shown)
+					break
+				}
+			}
+		}
+		ts.Close()
+	}
+}
+
+// taint adds evil to every string in v, and to every key of every object.
+func taint(v any, evil string) any {
+	switch x := v.(type) {
+	case string:
+		return x + evil
+	case []any:
+		for i := range x {
+			x[i] = taint(x[i], evil)
+		}
+		return x
+	case map[string]any:
+		out := map[string]any{}
+		for k, e := range x {
+			out[k+evil] = taint(e, evil)
+		}
+		return out
+	}
+	return v
+}
+
+func TestAPinnedKeyFileThatIsDamagedIsRefused(t *testing.T) {
+	e := start(t)
+	e.registered(t)
+	ids := e.pin(t)
+	path := filepath.Join(os.Getenv("VEILCTL_STATE"), "issuer-keys")
+	raw, _ := os.ReadFile(path)
+	pub := strings.Fields(string(raw))[1]
+	for name, text := range map[string]string{
+		"an id that is not the key's":    "0000000000000000 " + pub + "\n",
+		"a line with no key":             ids[0] + "\n",
+		"a key that is not base64":       ids[0] + " ???\n",
+		"nothing but comments and blank": "# none\n\n",
+	} {
+		os.WriteFile(path, []byte(text), 0o600)
+		if _, err := ctl(t, "decisions", "verify"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestEveryThingPrintedIsCleanedEvenWhenAFieldForgotToBe(t *testing.T) {
+	var out bytes.Buffer
+	w := &cleanWriter{w: &out}
+	in := "ok \x1b[2J‮⁦​ line\nnext\tcol é日本\r"
+	// Cut at every byte, so a rune split between writes is still one rune.
+	for cut := 0; cut <= len(in); cut++ {
+		out.Reset()
+		w.rest = nil
+		w.Write([]byte(in[:cut]))
+		w.Write([]byte(in[cut:]))
+		if got, want := out.String(), text(in); got != want {
+			t.Fatalf("cut at %d: %q, want %q", cut, got, want)
+		}
+	}
+	if got := out.String(); strings.ContainsAny(got, "\x1b‮⁦​\r") || !strings.Contains(got, "é日本") || !strings.Contains(got, "line\nnext\tcol") {
+		t.Errorf("%q", got)
 	}
 }

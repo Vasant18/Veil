@@ -416,12 +416,20 @@ func tokenCmd(args []string, out io.Writer) error {
 }
 
 func issuerCmd(args []string, out io.Writer) error {
-	if len(args) != 1 {
-		return errors.New("usage: veilctl issuer rotate | keys")
+	if len(args) == 0 {
+		return errors.New("usage: veilctl issuer rotate | keys | pin [-confirm KEY_ID,...]")
 	}
 	c, err := newClient()
 	if err != nil {
 		return err
+	}
+	switch args[0] {
+	case "pin":
+		return issuerPin(c, args[1:], out)
+	case "rotate", "keys":
+		if len(args) != 1 {
+			return errors.New("usage: veilctl issuer rotate | keys | pin [-confirm KEY_ID,...]")
+		}
 	}
 	switch args[0] {
 	case "rotate":
@@ -453,7 +461,7 @@ func issuerCmd(args []string, out io.Writer) error {
 		}
 		return w.Flush()
 	}
-	return errors.New("usage: veilctl issuer rotate | keys")
+	return errors.New("usage: veilctl issuer rotate | keys | pin [-confirm KEY_ID,...]")
 }
 
 func authzCmd(args []string, out io.Writer) error {
@@ -875,9 +883,33 @@ func summary(r decisions.Record) string {
 }
 
 // decisionsVerify reads the whole chain and its checkpoints and checks them
-// here, with the issuer's published keys: the control plane's own word is not
-// what is trusted.
+// here. The keys it trusts are the ones pinned on this machine, and the log
+// must extend the newest checkpoint this machine verified before: the control
+// plane's own word, and its own keys, are not what is trusted.
 func decisionsVerify(c *client, out io.Writer) error {
+	pins, err := loadPins()
+	if err != nil {
+		return err
+	}
+	pinned := map[string]string{}
+	for _, k := range pins {
+		pinned[k.KID] = k.Public
+	}
+	served, err := c.servedKeys()
+	if err != nil {
+		return err
+	}
+	for _, k := range served {
+		if pub, ok := pinned[k.KID]; !ok {
+			return fmt.Errorf("the control plane serves an issuer key (%s) that is not pinned here: if it was rotated on purpose, pin it with `veilctl issuer pin -confirm %s`; if not, do not trust this log", clean(k.KID), clean(k.KID))
+		} else if pub != k.Public {
+			return fmt.Errorf("the control plane serves key %s with a different public key than the one pinned here", clean(k.KID))
+		}
+	}
+	prev, err := loadSeen()
+	if err != nil {
+		return err
+	}
 	var all []decisions.Record
 	next := int64(1)
 	for {
@@ -899,23 +931,28 @@ func decisionsVerify(c *client, out io.Writer) error {
 	if err := json.Unmarshal(body, &cps); err != nil {
 		return err
 	}
-	body, err = c.do("GET", "/v1/agent/keys", nil)
-	if err != nil {
-		return err
-	}
-	var pubs []token.PublicKey
-	if err := json.Unmarshal(body, &pubs); err != nil {
-		return err
-	}
-	keys, err := decisions.Keys(pubs)
+	keys, err := decisions.Keys(pins)
 	if err != nil {
 		return err
 	}
 	if err := decisions.Verify(all, "", cps, keys, true); err != nil {
 		return fmt.Errorf("THE DECISION LOG DOES NOT VERIFY: %w", err)
 	}
+	if prev != nil {
+		if err := extends(*prev, all, cps); err != nil {
+			return fmt.Errorf("THE DECISION LOG DOES NOT VERIFY: %w", err)
+		}
+	}
 	fmt.Fprintf(out, "%d records and %d checkpoints verify\n", len(all), len(cps))
-	if len(cps) == 0 || (len(all) > 0 && cps[len(cps)-1].Seq < all[len(all)-1].Seq) {
+	if len(cps) == 0 {
+		fmt.Fprintln(out, "WARNING: the log has no checkpoints, so nothing anchors it: a rewrite of all of it would verify. Run `veilctl decisions checkpoint`, then verify again.")
+		return nil
+	}
+	last := cps[len(cps)-1]
+	if err := saveSeen(seen{Seq: last.Seq, Head: last.Head}); err != nil {
+		return fmt.Errorf("verified, but could not keep the checkpoint for next time: %w", err)
+	}
+	if len(all) > 0 && last.Seq < all[len(all)-1].Seq {
 		fmt.Fprintln(out, "(records after the newest checkpoint are covered by the next one: veilctl decisions checkpoint)")
 	}
 	return nil

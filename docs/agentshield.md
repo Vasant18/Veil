@@ -344,6 +344,34 @@ replaced and long strings cut.
   rewrite of entries after the newest checkpoint, which stays open for up to a
   minute. The issuer keys come from `GET /v1/agent/keys`, which lists retired
   ones too.
+- **`veilctl decisions verify` does not take its trust from the control plane
+  it checks.** A control plane that rewrote its log could serve keys of its own
+  that make the rewrite verify, so veilctl trusts only issuer keys pinned on the
+  machine it runs on (`VEILCTL_STATE`, default `~/.veilctl`; the file can be
+  moved with `VEILCTL_ISSUER_KEYS`). `veilctl issuer pin` lists what the control
+  plane serves and pins nothing; `veilctl issuer pin -confirm KEY_ID[,KEY_ID]`
+  pins exactly the ids named, so the operator reads them first, ideally against
+  a record the control plane cannot change. A served key that is not pinned, or
+  that has a pinned key's id with a different public key, fails the verification
+  with the way to pin it if it was rotated on purpose. Each successful
+  verification keeps the newest checkpoint (number and head hash) in
+  `last-checkpoint.json`; the next one fails when the log no longer holds that
+  record unchanged, when the newest checkpoint is older, or when no checkpoints
+  come back at all. A log with no checkpoint yet verifies with a loud warning
+  that nothing anchors it.
+- **Stronger, not built:** copy each checkpoint to a store the control plane
+  cannot rewrite (an append-only object store, or another machine's log) as it
+  is signed, and verify against that copy. Pinning on one operator's machine
+  protects against a control plane that is rewritten later; it does not protect
+  against one that was untrustworthy when it was first pinned, and the machine's
+  saved checkpoint is only as old as the last time someone verified.
+- veilctl prints nothing the control plane sent without making it safe for a
+  terminal: every command's output and every error goes through one writer
+  that replaces control characters (C0 and C1, escape sequences among them),
+  bidirectional overrides and isolates, other invisible format characters and
+  line and paragraph separators, keeping only newlines and tabs; single-line
+  fields are cleaned of those too, so a field cannot start a line of its own. A
+  policy body, which has lines, is the one thing printed with its newlines.
 - `GET /v1/decisions?from=`, `GET /v1/decisions/checkpoints` and
   `POST /v1/decisions/checkpoint` (sign one now) are the admin's.
 - `POST /v1/authz/dryrun?since_ms=` takes a candidate policy and replays the

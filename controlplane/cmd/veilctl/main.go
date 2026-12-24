@@ -29,7 +29,6 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
-	"unicode"
 
 	dryrunReport "github.com/Vasant18/veil/controlplane/dryrun"
 	"github.com/Vasant18/veil/controlplane/policy"
@@ -81,14 +80,22 @@ func (c *client) do(method, path string, body []byte) ([]byte, error) {
 	if resp.StatusCode >= 300 {
 		var e struct{ Error string }
 		if json.Unmarshal(out, &e) == nil && e.Error != "" {
-			return nil, errors.New(e.Error)
+			return nil, errors.New(clean(e.Error))
 		}
-		return nil, fmt.Errorf("%s %s: %s", method, path, resp.Status)
+		return nil, fmt.Errorf("%s %s: %s", method, path, clean(resp.Status))
 	}
 	return out, nil
 }
 
-func run(args []string, out io.Writer) error {
+func run(args []string, out io.Writer) (err error) {
+	// Whatever a command prints, or says when it fails, may hold words the
+	// control plane sent: they reach the terminal only through here.
+	out = &cleanWriter{w: out}
+	defer func() {
+		if err != nil {
+			err = errors.New(text(err.Error()))
+		}
+	}()
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -253,14 +260,6 @@ func fileArg(fs *flag.FlagSet, args []string) (string, error) {
 
 // clean makes text safe for a terminal: what a data plane sends (a tool's
 // name, a model, an error) could otherwise carry control sequences.
-func clean(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
-			return '?'
-		}
-		return r
-	}, s)
-}
 
 func when(ms int64) string {
 	if ms == 0 {
