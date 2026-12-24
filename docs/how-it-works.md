@@ -375,6 +375,8 @@ token travels in the `Veil-Agent-Token` header (HTTP) or is made by the wrap
 (`veil mcp wrap --agent NAME --agent-key FILE`), and VEIL removes it before
 anything goes upstream.
 
+![An agent logs in, and a call is decided with the token](diagrams/agentshield-login.svg)
+
 For each tool call the data plane asks the control plane, which decides in a
 fixed order: a deny rule, then what the token's scopes and the agent's roles
 allow, then a risk limit, then whether a rule, a role or the risk score asks
@@ -384,6 +386,8 @@ decides the call again, and that second decision spends the approval: it is for
 those exact arguments, once. Every decision is written to a hash-chained log
 with signed checkpoints, and `veilctl decisions verify` checks it against issuer
 keys and a last checkpoint pinned on the operator's machine.
+
+![The decision order, and an ask held for a person](diagrams/agentshield-decision.svg)
 
 If the control plane cannot be reached `fail` decides (`closed` by default).
 Anything it answers that is not an allow is never forwarded, whatever `fail`

@@ -75,14 +75,64 @@ in front of its command in the agent's MCP config.
 
 ## Which agent, and may it
 
-With AgentShield on, each agent has an identity and a key, logs in for a
-short-lived token, and every tool call it makes is decided by the control
-plane: allow, deny, or hold for a person to approve. Roles and CEL rules say
-who may do what; a risk score tightens that for an agent that misbehaves;
-decisions go into a hash-chained log whose checkpoints are signed and checked
-on the operator's machine. It is off by default and changes nothing when off.
-See [AgentShield](docs/agentshield.md); [RUNNING.md](RUNNING.md) lists the
-ports the scripts use.
+The rules above judge a call by its tool and its arguments, not by who made it.
+AgentShield gives each agent an identity and decides every tool call it makes:
+allow, deny, or hold for a person. It is off by default, and nothing changes
+while it is off.
+
+![Who decides what](docs/diagrams/veil-agentshield.svg)
+
+An agent has a key of its own, logs in for a token of a few minutes, and every
+call goes to the control plane with that token. Roles and CEL rules say what an
+agent may do. For `finance-agent`, with the role `finance-reader`:
+
+| Call | Decision | Why |
+|---|---|---|
+| `files.read_file {path: "reports/q3.pdf"}` | allow | the role may read files |
+| `db.query {sql: "SELECT ..."}` | allow | the role may query |
+| `mail.send_email {to: "x@other.com"}` | ask | a rule: the recipient is outside the company |
+| `db.delete_rows {table: "customers"}` | deny | no role gives it, and a rule denies deletes in prod |
+
+The order is fixed: a deny rule; then what the token's scopes and the agent's
+roles allow; then a risk limit; then whether a rule, a role or the risk score
+asks for a person; otherwise allow. An ask holds the call until someone runs
+`veilctl approve`, and that approval is for those exact arguments, once. Every
+decision goes into a hash-chained log with signed checkpoints, which
+`veilctl decisions verify` checks against keys pinned on the operator's machine.
+
+The attack suite runs each case with AgentShield off, where the attack has to
+get through, and on:
+
+| | Off | On |
+|---|---|---|
+| 14 attacks on an agent: no token, forged, expired, replayed login, wrong data plane, revoked, disabled agent, widened scopes; a tool no role gives; an approval used for another call, or by the owner; a flood to raise its risk score; two injected orders to an agent that only looks things up | 14 of 14 got through | 14 of 14 stopped |
+| ordinary work: a read, one token on two data planes, an approved call, a narrowed login, a lookup | works | 5 of 5 work |
+
+A call costs about 0.6 ms at the median with it on against 0.2 ms without
+(release build, arm64 laptop, loopback); `cache_allow` brings a repeated allowed
+call back to 0.2 ms, at the price of that call missing the log and the risk
+score.
+
+```sh
+VEILCP_ADMIN_TOKEN=... veilcp -planes planes.txt -approvers approvers.txt -issuer-key issuer.key
+export VEILCTL_TOKEN=...                                 # the same admin token, for veilctl
+veilctl authz push policy.toml -activate                 # roles and rules
+veilctl agent keygen -out finance.key
+veilctl agent add finance-agent -owner alice -role finance-reader -key finance.key.pub
+```
+
+```toml
+# veil.toml on the data plane
+[control]
+url  = "http://127.0.0.1:8790"
+name = "laptop"
+[agentshield]
+enabled = true
+```
+
+Then put `--agent finance-agent --agent-key finance.key` on `veil mcp wrap`.
+[AgentShield](docs/agentshield.md) has the policy format, the risk score,
+approvals and the limits; [RUNNING.md](RUNNING.md) lists the ports the scripts use.
 
 ## Not covered
 
@@ -91,5 +141,10 @@ ports the scripts use.
 - A tool that behaves differently behind an unchanged description: pins cover
   what a tool says, not what it does.
 - Rate limits are per process unless the control plane shares them.
+- AgentShield: the decision log's checkpoints are verified on one operator's
+  machine, not copied to a store the control plane cannot rewrite; there is one
+  control plane process, with no replication; a token is a bearer token until it
+  expires or is revoked; an agent's key file is as safe as the account that runs
+  its wrap.
 
 [How it works](docs/how-it-works.md) · [`learn/`](learn), the whole idea in one file · [Diagrams](docs/diagrams) · MIT
