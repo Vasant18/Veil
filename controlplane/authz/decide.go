@@ -12,19 +12,22 @@ import (
 
 // The step of the decision order that made a decision.
 const (
-	StepNoPolicy   = "no-policy"
-	StepAnonymous  = "anonymous"
-	StepBadToken   = "bad-token"
-	StepDenyRule   = "deny-rule"
-	StepScope      = "scope"
-	StepRiskDeny   = "risk-deny"
-	StepAskRule    = "ask-rule"
-	StepAskRole    = "ask-permission"
-	StepRiskAsk    = "risk-ask"
-	StepAllowRule  = "allow-rule"
-	StepAllowed    = "allowed"
-	StepApproved   = "approved"
-	StepDenied     = "approval-denied"
+	StepNoPolicy  = "no-policy"
+	StepAnonymous = "anonymous"
+	StepBadToken  = "bad-token"
+	StepDenyRule  = "deny-rule"
+	StepScope     = "scope"
+	StepRiskDeny  = "risk-deny"
+	StepAskRule   = "ask-rule"
+	StepAskRole   = "ask-permission"
+	StepRiskAsk   = "risk-ask"
+	StepAllowRule = "allow-rule"
+	StepAllowed   = "allowed"
+	StepApproved  = "approved"
+	StepDenied    = "approval-denied"
+	// StepUnshowable refuses a call that needs approval when its arguments
+	// cannot be shown to the approver in full.
+	StepUnshowable = "approval-unshowable"
 	StepBadRequest = "bad-request"
 )
 

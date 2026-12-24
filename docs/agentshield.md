@@ -249,25 +249,45 @@ happened. Two planes that both serve one agent both count for it.
 An `ask` decision creates an approval request bound to exactly that call: the
 agent, the data plane, the server, the tool and the SHA-256 of the canonical
 arguments (keys in order, no spacing, so the same call spelled two ways is one
-call). The request also keeps a redacted copy of the arguments, so the person
-who answers can see what they are saying yes to; requests older than a week are
-dropped.
+call). Requests older than a week are dropped.
+
+- **What is approved is what runs.** The hash covers the argument tree the data
+  plane sent for the decision, and the data plane forwards that same tree,
+  re-encoded, never the agent's raw bytes. Arguments that two readers could
+  read two ways (a key given twice, in another case or by an escape, invalid
+  UTF-8, a lone surrogate, a non-ASCII key) are denied at `authorize` before
+  any request exists, so no approval can ever cover a payload that a server
+  might read differently.
+- **An approver sees the whole call, or there is no approval.** The request
+  keeps the arguments in full (up to 32 KiB), beside the agent, the data plane,
+  the server, the tool, the hash and the expiry. A value under a name that
+  looks like a secret is not kept, and a call whose arguments hold one, or are
+  too large to read, is refused (step `approval-unshowable`, with the paths that
+  could not be shown) rather than approved by someone who could not see it. The
+  server, tool and arguments are the agent's own words: the view lists them as
+  `untrusted`, and control characters, bidirectional-text and zero-width
+  characters in them are written as `\u` escapes.
 
 - **Asking again is the same request.** A call that already has a waiting
   request gets that request's id, not a new one.
 - **The data plane holds the call** and waits on
   `GET /v1/plane/approvals/{id}?wait=` (a long-poll that wakes when a person
   answers; only the plane that asked may read it) up to `approval_wait`, 60
-  seconds by default. If the request is approved in time the call goes through;
-  if it is denied, or nobody answers, the agent gets a tool error that names the
-  request.
-- **One approval is one call, once.** Spending it, by the data plane's wait or
-  by the agent retrying the identical call, is one atomic step that only one
-  caller can win, and only before the request expires (`approval_ttl`, 10
+  seconds by default. The wait only **reports** what the people said. When it
+  says approved, the data plane decides the call again through
+  `POST /v1/plane/authorize`, and that is what spends the approval. If it is
+  denied, or nobody answers, the agent gets a tool error that names the request.
+- **Spending is a whole new decision.** Because the approval is spent only by
+  deciding the call again, everything the decision depends on is checked again at
+  that moment: the token (signature, expiry, revocation, audience), that the
+  agent is active and its login key still exists, its current roles, the active
+  policy and the risk. An approval given before the agent was disabled, a role
+  removed, the token revoked or the policy changed denying the call is not
+  honoured, and stays unspent.
+- **One approval is one call, once.** Spending it is one atomic step that only
+  one caller can win, and only before the request expires (`approval_ttl`, 10
   minutes by default). A call with any other argument, agent, plane or tool is
-  a different call and asks afresh. An approval still loses to the policy: a
-  deny rule added after the approval denies the call, and the approval stays
-  unspent.
+  a different call and asks afresh.
 - **A denial stands.** A call a person denied is denied, with their note, until
   that request runs out; asking again does not make new requests for someone to
   wear down.
@@ -285,7 +305,7 @@ dropped.
 
 Every step is in the decision log: `approval.request`, `approval.approve` or
 `approval.deny`, `approval.grant` when enough have approved, and `approval.use`
-(by the wait or by a retried call).
+when the call is decided again and the approval is spent.
 
 ### Decision log (`controlplane/decisions`)
 

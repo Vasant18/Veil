@@ -94,7 +94,7 @@ func TestAnAskBecomesARequestBoundToTheCall(t *testing.T) {
 	}
 }
 
-func TestAnApprovedCallGoesThroughOnceThroughTheWait(t *testing.T) {
+func TestWaitingReportsAnApprovalAndOnlyDecidingTheCallAgainSpendsIt(t *testing.T) {
 	s := startShield(t)
 	s.policy(t, financePolicy)
 	tok, _ := s.token(t, nil)
@@ -105,16 +105,23 @@ func TestAnApprovedCallGoesThroughOnceThroughTheWait(t *testing.T) {
 	if code, out := s.vote(t, carolToken, a.Approval, "approve", "looks fine"); code != 200 || !strings.Contains(out, `"approved"`) {
 		t.Fatalf("%d %s", code, out)
 	}
-	code, m := s.wait(t, planeToken, a.Approval, 0)
-	if code != 200 || m["status"] != "approved" || m["approvers"] != "carol" {
-		t.Fatalf("%d %v", code, m)
+	// Any number of waits report it, and none spends it.
+	for i := 0; i < 3; i++ {
+		code, m := s.wait(t, planeToken, a.Approval, 0)
+		if code != 200 || m["status"] != "approved" || m["approvers"] != "carol" {
+			t.Fatalf("%d %v", code, m)
+		}
 	}
-	// Spent: the same wait, or the same call, no longer gets through.
+	// Deciding the call again spends it, once.
+	b := s.askForMail(t, tok, outside)
+	if b.Effect != authz.Allow || b.Step != authz.StepApproved {
+		t.Fatalf("%+v", b)
+	}
 	if _, m := s.wait(t, planeToken, a.Approval, 0); m["status"] != "used" {
-		t.Errorf("an approval was given twice: %v", m)
+		t.Errorf("%v", m)
 	}
-	if b := s.askForMail(t, tok, outside); b.Effect != authz.Ask || b.Approval == a.Approval {
-		t.Errorf("the same call went through on a spent approval: %+v", b)
+	if c := s.askForMail(t, tok, outside); c.Effect != authz.Ask || c.Approval == a.Approval {
+		t.Errorf("the same call went through on a spent approval: %+v", c)
 	}
 	got := strings.Join(s.kinds(t), " ")
 	for _, want := range []string{"approval.request", "approval.approve", "approval.grant", "approval.use"} {
@@ -367,7 +374,7 @@ func TestOneApprovalIsSpentByExactlyOneOfManyAtOnce(t *testing.T) {
 	var mu sync.Mutex
 	through := 0
 	start := make(chan struct{})
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 12; i++ {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
@@ -383,17 +390,56 @@ func TestOneApprovalIsSpentByExactlyOneOfManyAtOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			if _, m := s.wait(t, planeToken, a.Approval, 0); m["status"] == "approved" {
-				mu.Lock()
-				through++
-				mu.Unlock()
-			}
+			s.wait(t, planeToken, a.Approval, 0) // reports; spends nothing
 		}()
 	}
 	close(start)
 	wg.Wait()
 	if through != 1 {
 		t.Errorf("%d callers were let through on one approval", through)
+	}
+}
+
+// What was true when a person said yes must still be true when the call is
+// made: the approval is spent through the whole decision, not on its own.
+func TestAnApprovalIsCheckedAgainWhenItIsSpent(t *testing.T) {
+	for name, change := range map[string]func(t *testing.T, s *shield, jti string){
+		"the agent is disabled": func(t *testing.T, s *shield, _ string) {
+			call(t, s.Server, adminToken, "POST", "/v1/agents/finance-agent/disable", "")
+		},
+		"the agent loses its role": func(t *testing.T, s *shield, _ string) {
+			call(t, s.Server, adminToken, "POST", "/v1/agents/finance-agent", `{"owner":"alice","roles":[]}`)
+		},
+		"the login key is removed": func(t *testing.T, s *shield, _ string) {
+			call(t, s.Server, adminToken, "DELETE", "/v1/agents/finance-agent/keys/"+s.kid, "")
+		},
+		"the token is revoked": func(t *testing.T, s *shield, jti string) {
+			call(t, s.Server, adminToken, "POST", "/v1/tokens/"+jti+"/revoke", "")
+		},
+		"the policy now denies the call": func(t *testing.T, s *shield, _ string) {
+			s.policy(t, financePolicy+"\n[[rule]]\nname = \"no-mail\"\nwhen = 'call.tool == \"send_email\"'\neffect = \"deny\"\n")
+		},
+		"the policy no longer lets the role send mail": func(t *testing.T, s *shield, _ string) {
+			s.policy(t, strings.Replace(financePolicy, `ask   = ["mail:send_email"]`, "", 1))
+		},
+	} {
+		s := startShield(t)
+		s.policy(t, financePolicy)
+		tok, jti := s.token(t, nil)
+		a := s.askForMail(t, tok, outside)
+		s.vote(t, carolToken, a.Approval, "approve", "")
+		change(t, s, jti)
+		// The wait still says what the person said.
+		if _, m := s.wait(t, planeToken, a.Approval, 0); m["status"] != "approved" {
+			t.Errorf("%s: %v", name, m)
+		}
+		// But the call is not let through, and the approval is not spent.
+		if b := s.askForMail(t, tok, outside); b.Effect == authz.Allow {
+			t.Errorf("%s: an approval was spent: %+v", name, b)
+		}
+		if got := s.approval(t, a.Approval); got.Status != store.ApprovalApproved {
+			t.Errorf("%s: the approval should be unspent: %+v", name, got)
+		}
 	}
 }
 
@@ -444,5 +490,109 @@ func TestApproverTokensMustBeTheirOwn(t *testing.T) {
 		if err := s.srv.SetApprovers(approvers); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+}
+
+func TestACallWithArgumentsTwoReadersCouldReadTwoWaysIsNeverAskedAbout(t *testing.T) {
+	s := startShield(t)
+	s.policy(t, `
+[[role]]
+name = "finance-reader"
+allow = ["mail:*"]
+[[rule]]
+name = "ask-about-everything"
+when = 'true'
+effect = "ask"
+`)
+	tok, _ := s.token(t, nil)
+	for name, args := range map[string]string{
+		"a key twice":        `{"to":"a@example.com","to":"x@other.com"}`,
+		"a key in two cases": `{"to":"a@example.com","TO":"x@other.com"}`,
+		"a key by escape":    `{"to":"a@example.com","t\u006f":"x@other.com"}`,
+		"a surrogate":        `{"to":"a\ud800"}`,
+		"a non-ASCII key":    `{"caf\u00e9":1}`,
+	} {
+		a := s.askForMail(t, tok, args)
+		if a.Effect != authz.Deny || a.Step != authz.StepBadRequest || a.Approval != "" {
+			t.Errorf("%s: %+v", name, a)
+		}
+	}
+	if list := s.listApprovals(t, "all"); len(list) != 0 {
+		t.Errorf("%d approvals were made for calls that could not be read one way", len(list))
+	}
+	// The same call written plainly is asked about.
+	if a := s.askForMail(t, tok, `{"to":"x@other.com"}`); a.Effect != authz.Ask || a.Approval == "" {
+		t.Errorf("%+v", a)
+	}
+}
+
+func TestAnApproverSeesTheWholeCallOrNoApprovalIsMade(t *testing.T) {
+	s := startShield(t)
+	s.policy(t, financePolicy)
+	tok, _ := s.token(t, nil)
+	long := strings.Repeat("a long paragraph of a message. ", 30)
+	a := s.askForMail(t, tok, fmt.Sprintf(`{"to":"x@other.com","body":%q,"tags":["a","b"],"n":12345678901234567890}`, long))
+	if a.Effect != authz.Ask {
+		t.Fatalf("%+v", a)
+	}
+	got := s.approval(t, a.Approval)
+	text := string(got.Args)
+	if !strings.Contains(text, long) || !strings.Contains(text, "12345678901234567890") || !strings.Contains(text, `"tags":["a","b"]`) {
+		t.Errorf("the approver was not shown all of the arguments: %s", text)
+	}
+	// Everything the approver needs to know who and what.
+	if got.Agent != "finance-agent" || got.Server != "mail" || got.Tool != "send_email" || len(got.ArgsSHA256) != 64 || got.ExpiresMs == 0 || got.Plane != "laptop" {
+		t.Errorf("%+v", got)
+	}
+	// The agent's own words are listed as data.
+	_, out := call(t, s.Server, carolToken, "GET", "/v1/approvals/"+a.Approval, "")
+	var view struct{ Untrusted []string }
+	json.Unmarshal([]byte(out), &view)
+	if strings.Join(view.Untrusted, ",") != "server,tool,args" {
+		t.Errorf("%s", out)
+	}
+	_, out = call(t, s.Server, carolToken, "GET", "/v1/approvals", "")
+	var listed []struct{ Untrusted []string }
+	if json.Unmarshal([]byte(out), &listed) != nil || len(listed) == 0 || strings.Join(listed[0].Untrusted, ",") != "server,tool,args" {
+		t.Errorf("the list does not mark the agent's words: %s", out)
+	}
+
+	// A call whose arguments hold something that looks like a secret cannot be
+	// approved: nobody could see what they were approving.
+	b := s.askForMail(t, tok, `{"to":"x@other.com","smtp":{"password":"hunter2"}}`)
+	if b.Effect != authz.Deny || b.Step != authz.StepUnshowable || !strings.Contains(b.Reason, "/smtp/password") || b.Approval != "" {
+		t.Errorf("%+v", b)
+	}
+	if strings.Contains(b.Reason, "hunter2") {
+		t.Errorf("the secret is in the reason: %s", b.Reason)
+	}
+	// Nor can one that is too large to read.
+	c := s.askForMail(t, tok, fmt.Sprintf(`{"to":"x@other.com","body":%q}`, strings.Repeat("x", maxApprovalArgs)))
+	if c.Effect != authz.Deny || c.Step != authz.StepUnshowable {
+		t.Errorf("%+v", c)
+	}
+	if list := s.listApprovals(t, "all"); len(list) != 1 {
+		t.Errorf("%d approvals; only the first could be shown", len(list))
+	}
+}
+
+func TestWhatAnApproverReadsHasNoControlOrBidiCharactersInIt(t *testing.T) {
+	s := startShield(t)
+	s.policy(t, financePolicy)
+	tok, _ := s.token(t, nil)
+	args := `{"to":"x@other.com","note":"safe\u202etxt.exe\u0085\u001b[2J\u200b\u2066"}`
+	a := s.askForMail(t, tok, args)
+	_, out := call(t, s.Server, carolToken, "GET", "/v1/approvals/"+a.Approval, "")
+	for _, r := range out {
+		if (r < 0x20 && r != '\n') || (r >= 0x7f && r <= 0x9f) || (r >= 0x200b && r <= 0x200f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2060 && r <= 0x2069) {
+			t.Errorf("U+%04X reaches the approver as it is", r)
+		}
+	}
+	if !strings.Contains(out, "safe") || !strings.Contains(out, "txt.exe") {
+		t.Errorf("the text itself is gone: %s", out)
+	}
+	// And the same call, hashed with or without them, is the same request.
+	if b := s.askForMail(t, tok, args); b.Approval != a.Approval {
+		t.Errorf("%s %s", a.Approval, b.Approval)
 	}
 }

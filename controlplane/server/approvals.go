@@ -5,13 +5,16 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Vasant18/veil/controlplane/agents"
 	"github.com/Vasant18/veil/controlplane/authz"
@@ -139,12 +142,18 @@ func (s *Server) settleAsk(ctx context.Context, policy *authz.Policy, a *agents.
 			return asking(d, a, found), found.ID, nil
 		}
 	}
+	shown, hidden := approvalArgs(b.Args)
+	if len(hidden) > 0 {
+		// A person must see all of what they approve.
+		return Answer{Decision: authz.Decision{Effect: authz.Deny, Step: authz.StepUnshowable,
+			Reason: "this call needs approval, but its arguments cannot be shown to an approver in full (" + strings.Join(hidden, "; ") + "), so it is refused"}, Agent: a.Name}, "", nil
+	}
 	id, err := newApprovalID()
 	if err != nil {
 		return Answer{}, "", err
 	}
 	req := store.Approval{
-		ID: id, Agent: a.Name, Plane: plane, Server: authz.Clean(b.Server), Tool: authz.Clean(b.Tool), ArgsSHA256: sha, Args: redactArgs(b.Args),
+		ID: id, Agent: a.Name, Plane: plane, Server: authz.Clean(b.Server), Tool: authz.Clean(b.Tool), ArgsSHA256: sha, Args: shown,
 		Step: d.Step, Rule: d.Rule, Reason: d.Reason, Need: policy.Approvers,
 		CreatedMs: now.UnixMilli(), ExpiresMs: now.Add(policy.ApprovalWindow()).UnixMilli(),
 	}
@@ -189,6 +198,89 @@ func deniedNote(a *store.Approval) string {
 	return ""
 }
 
+// approvalView is a request as an approver sees it. The server, the tool and
+// the arguments were written by the agent, and are listed as data: not to be
+// read as instructions, and cleaned of what could drive a terminal.
+type approvalView struct {
+	store.Approval
+	Untrusted []string `json:"untrusted"`
+}
+
+func view(a store.Approval) approvalView {
+	return approvalView{Approval: a, Untrusted: []string{"server", "tool", "args"}}
+}
+
+func views(list []store.Approval) []approvalView {
+	out := make([]approvalView, 0, len(list))
+	for _, a := range list {
+		out = append(out, view(a))
+	}
+	return out
+}
+
+const maxApprovalArgs = 32 << 10
+
+// approvalArgs is what an approver is shown of a call's arguments: all of
+// them, with control and bidirectional-text characters written as escapes. What
+// cannot be shown is listed: a value under a name that looks like a secret
+// (kept out of the stored copy), or arguments too large to read.
+func approvalArgs(raw []byte) (json.RawMessage, []string) {
+	if len(raw) > maxApprovalArgs {
+		return nil, []string{fmt.Sprintf("the arguments are %d bytes and at most %d can be shown", len(raw), maxApprovalArgs)}
+	}
+	var v any
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return nil, []string{"the arguments are not JSON"}
+	}
+	var hidden []string
+	var walk func(v any, path string) any
+	walk = func(v any, path string) any {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, x := range t {
+				p := path + "/" + authz.Clean(k)
+				if secretKey.MatchString(k) {
+					t[k] = "[hidden]"
+					hidden = append(hidden, "the value of "+p+" looks like a secret")
+				} else {
+					t[k] = walk(x, p)
+				}
+			}
+			return t
+		case []any:
+			for i, x := range t {
+				t[i] = walk(x, path+"/"+strconv.Itoa(i))
+			}
+		}
+		return v
+	}
+	v = walk(v, "")
+	sort.Strings(hidden)
+	out, err := json.Marshal(v)
+	if err != nil {
+		return nil, []string{"the arguments cannot be written out"}
+	}
+	return json.RawMessage(escapeText(string(out))), hidden
+}
+
+// escapeText writes control characters, and the characters that reorder or
+// hide text, as \u escapes in a JSON text: the JSON means the same, and a
+// terminal or a screen cannot be driven by it.
+func escapeText(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case unicode.IsControl(r) && r > 0x7e, r >= 0x200b && r <= 0x200f, r >= 0x202a && r <= 0x202e, r >= 0x2060 && r <= 0x2069, r == 0xfeff, r == 0x061c:
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
 	switch status {
@@ -205,7 +297,7 @@ func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
 		storeError(w, err)
 		return
 	}
-	reply(w, http.StatusOK, list)
+	reply(w, http.StatusOK, views(list))
 }
 
 func (s *Server) getApproval(w http.ResponseWriter, r *http.Request) {
@@ -214,7 +306,7 @@ func (s *Server) getApproval(w http.ResponseWriter, r *http.Request) {
 		storeError(w, err)
 		return
 	}
-	reply(w, http.StatusOK, a)
+	reply(w, http.StatusOK, view(*a))
 }
 
 // vote records an approver's answer to a request.
@@ -259,7 +351,7 @@ func (s *Server) vote(kind string) http.HandlerFunc {
 			}
 		}
 		s.approvalNotify()
-		reply(w, http.StatusOK, updated)
+		reply(w, http.StatusOK, view(*updated))
 	}
 }
 
@@ -287,18 +379,10 @@ func (s *Server) planeApproval(w http.ResponseWriter, r *http.Request) {
 		answer := map[string]any{"status": a.Status, "approval": a.ID, "expires_ms": a.ExpiresMs}
 		switch a.Status {
 		case store.ApprovalApproved:
-			used, err := s.store.UseApproval(ctx, id, s.now())
-			if err != nil {
-				storeError(w, err)
-				return
-			}
-			if !used {
-				answer["status"] = store.ApprovalUsed
-				break
-			}
-			if !s.recorded(w, r, "approval.use", map[string]any{"approval": id, "agent": a.Agent, "via": "wait"}) {
-				return
-			}
+			// Reported, not spent. The approval is spent when the call is
+			// decided again through authorize, so that everything the decision
+			// depends on is checked again: the token, the agent, its roles, the
+			// policy and the risk.
 			answer["approvers"] = approvedBy(a)
 		case store.ApprovalDenied:
 			answer["note"] = deniedNote(a)
