@@ -1,6 +1,7 @@
 package risk
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -77,5 +78,52 @@ func TestWeightsSetTheCaps(t *testing.T) {
 	}
 	if z := Compute(f, Weights{}); z.Total != 0 {
 		t.Errorf("zero weights: %+v", z)
+	}
+}
+
+func TestNoInputCanMoveAFactorOutsideItsRange(t *testing.T) {
+	w := Defaults()
+	for name, f := range map[string]Facts{
+		"negative counts":   {Denied: -50, Findings: -9999, CallsLastMinute: -5, PerMinute: -5},
+		"enormous counts":   {Denied: 1 << 40, Findings: 1 << 40, CallsLastMinute: 1e300, PerMinute: 1e300},
+		"not a number":      {CallsLastMinute: math.NaN(), PerMinute: math.NaN()},
+		"infinite":          {CallsLastMinute: math.Inf(1), PerMinute: math.Inf(-1)},
+		"int extremes":      {Denied: math.MaxInt, Findings: math.MinInt},
+		"a huge usual rate": {CallsLastMinute: 50, PerMinute: 1e12},
+	} {
+		s := Compute(f, w)
+		caps := map[string]int{"denied": w.Denied, "findings": w.Findings, "first_use": w.FirstUse, "rate": w.Rate, "untrusted": w.Untrusted}
+		for factor, cap := range caps {
+			if v := s.Factors[factor]; v < 0 || v > cap {
+				t.Errorf("%s: %s = %d, outside 0 to %d", name, factor, v, cap)
+			}
+		}
+		if s.Total < 0 || s.Total > 100 {
+			t.Errorf("%s: total %d", name, s.Total)
+		}
+	}
+	// A count so large that multiplying it wraps around must earn the cap, not
+	// wrap to a negative score.
+	for _, n := range []int{math.MaxInt, 1 << 62, 6_000_000_000_000_000_000, 7_000_000_000_000_000_000} {
+		if s := Compute(Facts{Denied: n, Findings: n}, w); s.Factors["denied"] != w.Denied || s.Factors["findings"] != w.Findings {
+			t.Errorf("a count of %d did not earn the cap: %+v", n, s)
+		}
+	}
+	// A negative count earns nothing; it does not cancel a real one.
+	if s := Compute(Facts{Denied: -50}, w); s.Total != 0 {
+		t.Errorf("%+v", s)
+	}
+	if s := Compute(Facts{Findings: 1 << 40}, w); s.Factors["findings"] != w.Findings {
+		t.Errorf("an enormous count must earn the cap: %+v", s)
+	}
+	// Weights outside 0 to 100 are held to it as well.
+	s := Compute(Facts{Denied: 99, FirstUse: true, Tier: "untrusted", CallsLastMinute: 9999}, Weights{Denied: -5, Findings: 500, FirstUse: 1 << 40, Rate: -1, Untrusted: 9999})
+	for factor, v := range s.Factors {
+		if v < 0 || v > 100 {
+			t.Errorf("%s = %d", factor, v)
+		}
+	}
+	if s.Total < 0 || s.Total > 100 {
+		t.Errorf("%+v", s)
 	}
 }

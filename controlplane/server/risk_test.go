@@ -2,8 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -123,6 +125,7 @@ func TestFindingsInAnAgentsTrafficRaiseItsRisk(t *testing.T) {
 	s := startShield(t)
 	s.policy(t, riskPolicy)
 	tok, _ := s.token(t, nil)
+	s.authorize(t, planeToken, tok, "db", "query", `{}`) // laptop now serves finance-agent
 	audit := strings.Join([]string{
 		`{"kind":"mcp","action":"redacted","agent":"finance-agent","findings":[{"category":"secret","count":2}]}`,
 		`{"kind":"mcp","action":"forwarded","agent":"finance-agent","findings":[{"category":"injection","count":1}]}`,
@@ -138,6 +141,126 @@ func TestFindingsInAnAgentsTrafficRaiseItsRisk(t *testing.T) {
 	s.authorize(t, planeToken, tok, "db", "query", `{}`)
 	if b := s.lastDecision(t); b.Factors["findings"] != 15 {
 		t.Errorf("%+v", b)
+	}
+}
+
+func TestADataPlaneCannotMoveAnAgentsRiskThatItDoesNotServe(t *testing.T) {
+	s := startShield(t)
+	s.policy(t, riskPolicy)
+	tok, _ := s.token(t, nil)
+	s.authorize(t, planeToken, tok, "db", "query", `{}`) // laptop serves finance-agent; ci does not
+	line := `{"kind":"mcp","action":"redacted","agent":"finance-agent","findings":[{"category":"secret","count":50}]}`
+	if code, out := call(t, s.Server, ciToken, "POST", "/v1/plane/audit", line); code != http.StatusAccepted {
+		t.Fatalf("%d %s", code, out)
+	}
+	if sc := s.riskOf(t, "finance-agent"); sc.Factors["findings"] != 0 {
+		t.Errorf("another plane's lines raised the score: %+v", sc)
+	}
+	// The admin sees the claim.
+	if code, _ := call(t, s.Server, planeToken, "GET", "/v1/audit/claimed-agents", ""); code != http.StatusUnauthorized {
+		t.Errorf("a plane read the claims: %d", code)
+	}
+	code, out := call(t, s.Server, adminToken, "GET", "/v1/audit/claimed-agents", "")
+	var claims []struct {
+		Plane, Agent string
+		Lines        int
+	}
+	if code != 200 || json.Unmarshal([]byte(out), &claims) != nil || len(claims) != 1 || claims[0].Plane != "ci" || claims[0].Agent != "finance-agent" || claims[0].Lines != 1 {
+		t.Fatalf("%d %s", code, out)
+	}
+	// The plane that serves the agent may name it, and a token for one plane
+	// does not make an agent served by another.
+	scoped, _ := s.token(t, func(r *token.LoginRequest) { r.Aud = []string{"laptop"} })
+	if a := s.authorize(t, ciToken, scoped, "db", "query", `{}`); a.Step != authz.StepBadToken {
+		t.Fatalf("%+v", a)
+	}
+	call(t, s.Server, ciToken, "POST", "/v1/plane/audit", line)
+	if sc := s.riskOf(t, "finance-agent"); sc.Factors["findings"] != 0 {
+		t.Errorf("a refused token made ci a plane that serves the agent: %+v", sc)
+	}
+	call(t, s.Server, planeToken, "POST", "/v1/plane/audit", line)
+	if sc := s.riskOf(t, "finance-agent"); sc.Factors["findings"] != 30 {
+		t.Errorf("%+v", sc)
+	}
+}
+
+func TestHostileCountsInAuditLinesCannotMoveTheScore(t *testing.T) {
+	s := startShield(t)
+	s.policy(t, riskPolicy)
+	tok, _ := s.token(t, nil)
+	s.authorize(t, planeToken, tok, "db", "query", `{}`)
+	hostile := strings.Join([]string{
+		`{"action":"x","agent":"finance-agent","findings":[{"category":"secret","count":-100000}]}`,
+		`{"action":"x","agent":"finance-agent","findings":[{"category":"secret","count":99999999999999}]}`,
+		`{"action":"x","agent":"finance-agent","findings":[{"category":"secret","count":1.5}]}`,
+		`{"action":"x","agent":"finance-agent","findings":[7,"x",null]}`,
+	}, "\n")
+	call(t, s.Server, planeToken, "POST", "/v1/plane/audit", hostile)
+	if sc := s.riskOf(t, "finance-agent"); sc.Factors["findings"] != 0 || sc.Total != 0 {
+		t.Errorf("%+v", sc)
+	}
+	// A real finding still counts beside them.
+	call(t, s.Server, planeToken, "POST", "/v1/plane/audit", `{"action":"x","agent":"finance-agent","findings":[{"category":"secret","count":2}]}`)
+	if sc := s.riskOf(t, "finance-agent"); sc.Factors["findings"] != 10 {
+		t.Errorf("%+v", sc)
+	}
+}
+
+// Many calls at once must see each other: only one is the first call to a tool,
+// and the score of each reflects the calls decided before it.
+func TestCallsAtTheSameTimeSeeEachOther(t *testing.T) {
+	s := startShield(t)
+	s.policy(t, riskPolicy)
+	tok, _ := s.token(t, func(r *token.LoginRequest) { r.TTLSeconds = 900 })
+	const rounds, parallel = 8, 12
+	for round := 0; round < rounds; round++ {
+		tool := fmt.Sprintf("read_%d", round)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < parallel; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				b, _ := json.Marshal(map[string]any{"server": "files", "tool": tool, "token": tok})
+				if code, out := call(t, s.Server, planeToken, "POST", "/v1/plane/authorize", string(b)); code != http.StatusOK {
+					t.Errorf("%d %s", code, out)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+	}
+	first := map[string]int{}
+	lastRate := -1
+	total := 0
+	for _, rec := range s.log(t).Records {
+		if rec.Kind != "decision" {
+			continue
+		}
+		var b decisionBody
+		json.Unmarshal([]byte(rec.Body), &b)
+		total++
+		if b.Factors["first_use"] > 0 {
+			first[b.Tool]++
+		}
+		// Calls are all in one minute, so each decision sees more calls than
+		// the one before it, in the order they were logged.
+		if b.Factors["rate"] < lastRate {
+			t.Errorf("decision %d saw less activity (%d) than the one before it (%d)", rec.Seq, b.Factors["rate"], lastRate)
+		}
+		lastRate = b.Factors["rate"]
+	}
+	if total != rounds*parallel {
+		t.Fatalf("%d decisions logged", total)
+	}
+	for round := 0; round < rounds; round++ {
+		if n := first[fmt.Sprintf("read_%d", round)]; n != 1 {
+			t.Errorf("read_%d was the first call to its tool for %d callers at once", round, n)
+		}
+	}
+	if lastRate != 20 {
+		t.Errorf("ninety-six calls in a minute earned a rate of %d, not the full 20", lastRate)
 	}
 }
 

@@ -54,6 +54,7 @@ func startShield(t *testing.T) *shield {
 	}
 	sh := &shield{srv: srv, st: st, db: dbPath, now: epoch, agent: "finance-agent"}
 	srv.clock = sh.clockNow
+	st.SetClock(sh.clockNow)
 	iss, err := token.NewIssuer(epoch)
 	if err != nil {
 		t.Fatal(err)

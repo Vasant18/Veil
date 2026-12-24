@@ -70,8 +70,9 @@ func (s *Store) ToolSeen(ctx context.Context, agent, server, tool string) (bool,
 }
 
 // NoteCall counts one call by an agent: in its minute, and in the tools it
-// has used. denied says it was refused.
-func (s *Store) NoteCall(ctx context.Context, agent, server, tool string, denied bool, at time.Time) error {
+// has used. denied says it was refused. plane is the data plane that asked:
+// from now on its audit lines may name this agent.
+func (s *Store) NoteCall(ctx context.Context, plane, agent, server, tool string, denied bool, at time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -82,6 +83,10 @@ func (s *Store) NoteCall(ctx context.Context, agent, server, tool string, denied
 		d = 1
 	}
 	minute := at.Unix() / 60
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plane_agents (plane, agent, last_ms) VALUES (?, ?, ?)
+		ON CONFLICT (plane, agent) DO UPDATE SET last_ms = excluded.last_ms`, plane, agent, at.UnixMilli()); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO agent_minutes (agent, minute, calls, denied) VALUES (?, ?, 1, ?)
 		ON CONFLICT (agent, minute) DO UPDATE SET calls = calls + 1, denied = denied + ?`, agent, minute, d, d); err != nil {
 		return err
@@ -103,13 +108,19 @@ func (s *Store) NoteCall(ctx context.Context, agent, server, tool string, denied
 }
 
 // RecentFindings counts the secret and injection findings in the audit lines
-// that name an agent, since a time. The prompt-injection classifier counts as
-// injection.
+// counted for an agent, since a time. The prompt-injection classifier counts as
+// injection. A finding's count is believed only if it is a whole number from 0
+// to 1000 (a finding with none counts once); anything else counts for nothing,
+// so a crafted line can neither lower the total nor inflate it.
 func (s *Store) RecentFindings(ctx context.Context, agent string, sinceMs int64) (int, error) {
 	var n int
-	row := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(coalesce(json_extract(j.value, '$.count'), 1)), 0)
+	row := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE
+			WHEN j.type != 'object' THEN 0
+			WHEN coalesce(json_extract(j.value, '$.category'), '') NOT IN ('secret', 'injection', 'classifier') THEN 0
+			WHEN json_type(j.value, '$.count') = 'integer' AND json_extract(j.value, '$.count') BETWEEN 0 AND 1000 THEN json_extract(j.value, '$.count')
+			WHEN json_type(j.value, '$.count') IS NULL THEN 1
+			ELSE 0 END), 0)
 		FROM audit, json_each(audit.line, '$.findings') AS j
-		WHERE audit.ts_ms >= ?2 AND json_extract(audit.line, '$.agent') = ?1
-		AND json_extract(j.value, '$.category') IN ('secret', 'injection', 'classifier')`, agent, sinceMs)
+		WHERE audit.agent = ?1 AND audit.ts_ms >= ?2`, agent, sinceMs)
 	return n, row.Scan(&n)
 }

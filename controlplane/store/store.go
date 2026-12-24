@@ -52,7 +52,21 @@ CREATE INDEX IF NOT EXISTS audit_plane_ts ON audit (plane, ts_ms);
 
 var ErrNotFound = errors.New("not found")
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db    *sql.DB
+	clock func() time.Time
+}
+
+// SetClock makes audit lines and the vouching of agents use a clock other
+// than the wall clock, for the control plane's tests.
+func (s *Store) SetClock(f func() time.Time) { s.clock = f }
+
+func (s *Store) timeNow() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
 
 // Open opens or creates the database at path.
 func Open(path string) (*Store, error) {
@@ -63,11 +77,15 @@ func Open(path string) (*Store, error) {
 	// One connection: SQLite takes one writer at a time anyway, and this
 	// keeps every write in order without lock errors.
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema + anchorSchema + agentSchema + tokenSchema + authzSchema + decisionSchema + riskSchema); err != nil {
+	if _, err := db.Exec(schema + anchorSchema + agentSchema + tokenSchema + authzSchema + decisionSchema + riskSchema + claimSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	return &Store{db}, nil
+	if err := migrateAudit(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &Store{db: db}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -207,21 +225,30 @@ func (s *Store) Planes(ctx context.Context) ([]Plane, error) {
 
 // AddAudit stores audit lines from one data plane. A line that is not a JSON
 // object is skipped and counted, not stored.
+//
+// A line may name an agent. It is counted for that agent (in risk) only when
+// the control plane has itself authorized that agent for this plane within the
+// last day; otherwise it is stored like any other line, counted for no one, and
+// the name is kept in a list for an admin to see.
 func (s *Store) AddAudit(ctx context.Context, plane string, lines [][]byte) (stored, skipped int, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO audit (plane, ts_ms, kind, action, line) VALUES (?, ?, ?, ?, ?)`)
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO audit (plane, ts_ms, kind, action, line, agent) VALUES (?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer stmt.Close()
+	at := s.timeNow()
+	known := map[string]bool{}
+	claimed := map[string]int{}
 	for _, line := range lines {
 		var rec struct {
 			Kind   string `json:"kind"`
 			Action string `json:"action"`
+			Agent  string `json:"agent"`
 		}
 		if json.Unmarshal(line, &rec) != nil || rec.Action == "" {
 			skipped++
@@ -237,12 +264,37 @@ func (s *Store) AddAudit(ctx context.Context, plane string, lines [][]byte) (sto
 			skipped++
 			continue
 		}
+		who := ""
+		if rec.Agent != "" {
+			ok, seen := known[rec.Agent]
+			if !seen {
+				if ok, err = vouched(ctx, tx, plane, rec.Agent, at); err != nil {
+					return 0, 0, err
+				}
+				known[rec.Agent] = ok
+			}
+			if ok {
+				who = rec.Agent
+			} else {
+				claimed[rec.Agent]++
+			}
+		}
 		// Kept and searched by when it arrived, not by when the plane says
 		// it happened: a plane's clock must not decide how long a line lives.
-		if _, err := stmt.ExecContext(ctx, plane, now(), rec.Kind, rec.Action, escapeControls(compact.String())); err != nil {
+		if _, err := stmt.ExecContext(ctx, plane, at.UnixMilli(), rec.Kind, rec.Action, escapeControls(compact.String()), who); err != nil {
 			return 0, 0, err
 		}
 		stored++
+	}
+	for agent, n := range claimed {
+		if err := noteClaim(ctx, tx, plane, agent, n, at); err != nil {
+			return 0, 0, err
+		}
+	}
+	if len(claimed) > 0 {
+		if err := pruneClaims(ctx, tx); err != nil {
+			return 0, 0, err
+		}
 	}
 	return stored, skipped, tx.Commit()
 }
@@ -300,6 +352,12 @@ func (s *Store) Audit(ctx context.Context, q Query) ([]json.RawMessage, error) {
 func (s *Store) Prune(ctx context.Context, keep time.Duration) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM audit WHERE ts_ms < ?`, now()-keep.Milliseconds())
 	if err != nil {
+		return 0, err
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM plane_agents WHERE last_ms < ?`, now()-(2*vouchFor).Milliseconds()); err != nil {
+		return 0, err
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM claimed_agents WHERE last_ms < ?`, now()-keep.Milliseconds()); err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()

@@ -215,9 +215,34 @@ except the last two minutes. A call refused because of the agent's risk is not
 counted as a refusal: otherwise an agent that kept asking would keep itself
 locked out for as long as it asked. All five factors are always present, so a
 rule can read `risk.factors.denied`; `GET /v1/agents/{name}/risk` shows the
-score and what each factor counted, and each decision entry records both. The
-audit lines come from the data planes, which are trusted to name the agent
-correctly; a data plane could raise the risk of an agent it does not serve.
+score and what each factor counted, and each decision entry records both.
+
+What keeps the score honest:
+
+- **Counts are bounded.** Every count is held to 0 to 1000 before it is
+  multiplied, each factor to 0 and its cap, the weights to 0 to 100 and the
+  total to 0 to 100, so no input can overflow a factor, lower a score below
+  its true floor or push it past the cap.
+- **A finding's count is believed only if it is a whole number from 0 to
+  1000;** a finding with no count counts once; a negative, fractional, huge or
+  non-numeric count, and an entry that is not a finding, counts for nothing.
+- **An audit line counts for an agent only if the control plane has itself
+  authorized that agent for the plane that sent it, in the last day.** The
+  control plane notes `(plane, agent)` when it decides a call, which needs a
+  token that is valid for that plane (its audience covers the plane). A line
+  from another plane that names the agent is stored, counted for no one, and
+  its name is listed for the admin at `GET /v1/audit/claimed-agents`. The
+  refusals, the rate, the first use and the tier come from the control plane's
+  own decisions, not from data plane reports.
+- **An agent's calls take turns.** Scoring a call, deciding it, counting it and
+  writing its entry happen under one lock per agent, so a burst of calls at once
+  each see the others (only one is the first call to a tool), and the log lists
+  them in the order they were scored. The lock is in the control plane's
+  process: a second veilcp sharing the database would not share it.
+
+What remains: a data plane that does serve an agent can still report findings
+for it, within the bounds above; the control plane cannot check that a finding
+happened. Two planes that both serve one agent both count for it.
 
 ### Approvals (`controlplane/approvals`)
 

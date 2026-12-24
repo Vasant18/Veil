@@ -54,6 +54,7 @@ type Server struct {
 	clock      func() time.Time
 	authzCache policyCache
 	recordArgs bool
+	agentLocks sync.Map
 }
 
 type planeCred struct {
@@ -121,6 +122,7 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /v1/authz/policies/{version}/activate", s.activateAuthz)
 	admin("POST /v1/authz/explain", s.explain)
 	admin("GET /v1/agents/unknown", s.unknownCalls)
+	admin("GET /v1/audit/claimed-agents", s.claimedAgents)
 	plane("POST /v1/plane/authorize", s.authorize)
 	admin("GET /v1/decisions", s.listDecisions)
 	admin("GET /v1/decisions/checkpoints", s.listCheckpoints)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -198,41 +199,57 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	if len(b.Args) == 0 {
 		b.Args = json.RawMessage("{}")
 	}
-	ctx, plane := r.Context(), plane(r)
-	ans, body, err := s.decide(ctx, plane, b)
-	if err != nil {
-		storeError(w, err)
-		return
-	}
-	// The decision is written down before the data plane hears of it.
-	if err := s.record(ctx, "decision", body); err != nil {
+	ans, err := s.decide(r.Context(), plane(r), b)
+	if errors.Is(err, errNotRecorded) {
 		log.Printf("veilcp: recording a decision: %v", err)
 		fail(w, http.StatusInternalServerError, "the decision could not be recorded; see the control plane's log")
+		return
+	}
+	if err != nil {
+		storeError(w, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	reply(w, http.StatusOK, ans)
 }
 
-func (s *Server) decide(ctx context.Context, plane string, b authorizeBody) (Answer, decisionBody, error) {
+var errNotRecorded = errors.New("the decision could not be written to the log")
+
+// agentLock is the lock that makes an agent's calls take turns. A decision
+// reads the agent's recent history, decides, and adds itself to that history;
+// run side by side, calls would all read the same history, so a burst or a
+// first call to a tool could be made by many at once and each look like the
+// first.
+func (s *Server) agentLock(name string) *sync.Mutex {
+	m, _ := s.agentLocks.LoadOrStore(name, new(sync.Mutex))
+	return m.(*sync.Mutex)
+}
+
+// decide answers one call and writes the decision down before returning, so a
+// decision nobody can see is not made. For an agent, scoring the call, deciding
+// it, counting it and logging it happen under the agent's lock.
+func (s *Server) decide(ctx context.Context, plane string, b authorizeBody) (Answer, error) {
 	body := decisionBody{Plane: plane, Server: authz.Clean(b.Server), Tool: authz.Clean(b.Tool), ArgsSHA256: argsHash(b.Args)}
 	if s.recordArgs {
 		body.Args = redactArgs(b.Args)
 	}
-	finish := func(a Answer) (Answer, decisionBody, error) {
+	finish := func(a Answer) (Answer, error) {
 		body.Decision, body.Step, body.Rule, body.Permission, body.Reason, body.Failed = a.Effect, a.Step, a.Rule, a.Permission, a.Reason, a.Failed
-		return a, body, nil
+		if err := s.record(ctx, "decision", body); err != nil {
+			return Answer{}, fmt.Errorf("%w: %v", errNotRecorded, err)
+		}
+		return a, nil
 	}
 	policy, _, err := s.activeAuthz(ctx)
 	if errors.Is(err, errNoPolicy) {
 		return finish(Answer{Decision: authz.Refuse(authz.StepNoPolicy, "no authorization policy is active, so every call is refused")})
 	}
 	if err != nil {
-		return Answer{}, body, err
+		return Answer{}, err
 	}
 	if b.Token == "" {
 		if err := s.store.NoteUnknown(ctx, plane, b.Server, b.Tool, s.now()); err != nil {
-			return Answer{}, body, err
+			return Answer{}, err
 		}
 		return finish(Answer{Decision: policy.ForAnonymous()})
 	}
@@ -242,13 +259,16 @@ func (s *Server) decide(ctx context.Context, plane string, b authorizeBody) (Ans
 		return finish(Answer{Decision: authz.Refuse(authz.StepBadToken, string(refusal))})
 	}
 	if err != nil {
-		return Answer{}, body, err
+		return Answer{}, err
 	}
+	mu := s.agentLock(agent.Name)
+	mu.Lock()
+	defer mu.Unlock()
 	body.Agent, body.JTI, body.Scopes, body.Iat, body.Exp = agent.Name, claims.JTI, claims.Scopes, claims.Iat, claims.Exp
 	now := s.now()
 	score, err := s.riskFor(ctx, agent, b.Server, b.Tool, policy.RiskWeights(), now)
 	if err != nil {
-		return Answer{}, body, err
+		return Answer{}, err
 	}
 	body.Risk, body.Factors = score.Total, score.Factors
 	d := policy.Decide(authz.Input{
@@ -257,11 +277,10 @@ func (s *Server) decide(ctx context.Context, plane string, b authorizeBody) (Ans
 	})
 	// A call refused for the agent's risk does not add to its risk: that
 	// would keep a quiet agent locked out for as long as it asked.
-	if err := s.store.NoteCall(ctx, agent.Name, b.Server, b.Tool, d.Effect == authz.Deny && d.Step != authz.StepRiskDeny, now); err != nil {
-		return Answer{}, body, err
+	if err := s.store.NoteCall(ctx, plane, agent.Name, b.Server, b.Tool, d.Effect == authz.Deny && d.Step != authz.StepRiskDeny, now); err != nil {
+		return Answer{}, err
 	}
-	a, bd, _ := finish(Answer{Decision: d, Agent: agent.Name})
-	return a, bd, nil
+	return finish(Answer{Decision: d, Agent: agent.Name})
 }
 
 // explain says what the active policy, or a version of it, would decide for
@@ -311,6 +330,18 @@ func (s *Server) explain(w http.ResponseWriter, r *http.Request) {
 		in.Claims = claimsFor(agent, b.Scopes, s)
 	}
 	reply(w, http.StatusOK, Answer{Decision: policy.Decide(in), Agent: agent.Name})
+}
+
+// claimedAgents lists agent names that a data plane's audit lines used though
+// the control plane never authorized that agent for the plane. Those lines are
+// counted for no one.
+func (s *Server) claimedAgents(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ClaimedAgents(r.Context())
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	reply(w, http.StatusOK, list)
 }
 
 func (s *Server) unknownCalls(w http.ResponseWriter, r *http.Request) {
