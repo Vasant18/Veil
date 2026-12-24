@@ -104,11 +104,13 @@ fn current(c: &Current) -> Arc<Guard> {
 
 /// wrap runs command as a stdio MCP server, with the agent on agent_in and
 /// agent_out, until one side is done. It returns the server's exit status.
+/// The variables named in hide are not passed to the server.
 pub async fn wrap<R, W>(
     guard: Current,
     agent_in: R,
     agent_out: W,
     command: &[String],
+    hide: &[String],
 ) -> io::Result<ExitStatus>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -117,7 +119,11 @@ where
     let (program, args) = command
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no server command to run"))?;
-    let mut child = Command::new(program)
+    let mut cmd = Command::new(program);
+    for name in hide {
+        cmd.env_remove(name);
+    }
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

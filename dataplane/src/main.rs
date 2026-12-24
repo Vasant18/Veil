@@ -371,6 +371,13 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return fail(e),
             };
+            // The server this runs is not the plane: it does not get the plane's token.
+            let hide: Vec<String> = cfg
+                .control
+                .iter()
+                .map(|c| c.token_env.clone())
+                .chain(["VEIL_PLANE_TOKEN".to_string()])
+                .collect();
             let shield = match build_shield(&cfg, &control, agent.as_deref(), agent_key.as_deref())
             {
                 Ok(s) => s,
@@ -434,9 +441,14 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
                 // The guard holds its own; this one would keep the writer waiting.
                 drop(audit);
             }
-            let status =
-                veil::mcp_wrap::wrap(current, tokio::io::stdin(), tokio::io::stdout(), &command)
-                    .await;
+            let status = veil::mcp_wrap::wrap(
+                current,
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                &command,
+                &hide,
+            )
+            .await;
             // The follower holds an Audit handle; the writer ends once it is gone.
             if let Some(f) = follower {
                 f.abort();

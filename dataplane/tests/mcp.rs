@@ -253,3 +253,60 @@ fn the_servers_exit_code_comes_through() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("start /no/such/server"));
 }
+
+#[test]
+fn the_server_a_wrap_runs_never_gets_the_planes_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_mcp.py");
+    for (token_env, extra) in [
+        ("VEIL_PLANE_TOKEN", ""),
+        (
+            "MY_PLANE_TOKEN",
+            "\n[control]\nurl = \"http://127.0.0.1:9\"\nname = \"p\"\ntoken_env = \"MY_PLANE_TOKEN\"\naudit = false\n",
+        ),
+    ] {
+        let path = dir.path().join(format!("{token_env}.toml"));
+        std::fs::write(
+            &path,
+            format!("{}{extra}", std::fs::read_to_string(&cfg).unwrap()),
+        )
+        .unwrap();
+        let mut child = veil(
+            &path,
+            &["mcp", "wrap", "--name", "fs", "--", "python3", fake],
+        )
+        .env(token_env, "plane-token-0123456789")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            request(
+                7,
+                "tools/call",
+                json!({"name": "plane_env", "arguments": {}})
+            )
+        )
+        .unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        // Without a reachable control plane the first call may be refused; what
+        // matters is that when the server did answer, it saw no token.
+        assert!(
+            !said.contains("plane token is set"),
+            "{token_env}: the server saw the plane's token: {said}"
+        );
+        if extra.is_empty() {
+            assert!(
+                said.contains("plane token is not set"),
+                "the server did not answer: {said}"
+            );
+        }
+    }
+}

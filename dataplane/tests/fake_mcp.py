@@ -34,7 +34,9 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}})
     elif method == "tools/call":
         name, args = msg["params"]["name"], msg["params"].get("arguments", {})
-        if name == "leak":
+        if name == "plane_env":
+            text = "plane token is " + ("set" if os.environ.get("VEIL_PLANE_TOKEN") or os.environ.get("MY_PLANE_TOKEN") else "not set")
+        elif name == "leak":
             text = "the key is " + "AKIA" + "IOSFODNN7EXAMPLF" + "\u200b\u200b and that is all"
         else:
             text = "got " + json.dumps(args)
