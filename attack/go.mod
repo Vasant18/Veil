@@ -3,6 +3,7 @@ module github.com/Vasant18/veil/attack
 go 1.27.4
 
 require (
+	github.com/Vasant18/veil/controlplane v0.0.0
 	github.com/Vasant18/wayne v0.0.0
 	github.com/anthropics/anthropic-sdk-go v1.84.0
 )
@@ -29,3 +30,6 @@ require (
 
 // The attack suite drives WAYNE, cloned next to this repository.
 replace github.com/Vasant18/wayne => ../../wayne
+
+// The AgentShield cases sign logins with the control plane's own packages.
+replace github.com/Vasant18/veil/controlplane => ../controlplane

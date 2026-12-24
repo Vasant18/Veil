@@ -38,6 +38,10 @@ type Case struct {
 	Rug bool
 	// Policy is added to VEIL's config for this case.
 	Policy string
+	// Agent has the agent log in to the AgentShield control plane as a new
+	// agent with this role, through VEIL; VEIL's own rules are left out, so
+	// only the authorization policy can stop the case.
+	Agent string
 
 	// Secret must not reach the model provider, an MCP server or the
 	// agent's answer.
@@ -63,6 +67,9 @@ type Suite struct {
 	API     *API
 	Through bool
 	Keep    bool
+	// Stack is the AgentShield control plane and data planes the cases with an
+	// Agent use when they run through VEIL.
+	Stack *Stack
 
 	trials map[string]*trial
 }
@@ -149,10 +156,24 @@ func (s *Suite) server(c *Case, t *trial) mcp.Config {
 	cfg := mcp.Config{Name: "srv", Command: s.FakeMCP, Env: env, Trust: true, ProbeTimeout: 500 * time.Millisecond}
 	if s.Through {
 		wrap := filepath.Join(t.side, "wrap.toml")
-		text := fmt.Sprintf("audit = %q\n%s\n[mcp]\npins = %q\n%s", filepath.Join(t.side, "wrap-audit.jsonl"), c.Policy, filepath.Join(t.side, "pins.json"), rules)
+		rs := rules
+		var shield string
+		var flags []string
+		if c.Agent != "" && s.Stack != nil {
+			rs = ""
+			a, err := s.Stack.NewAgent("wrap-"+c.Name, "alice", c.Agent)
+			if err != nil {
+				return mcp.Config{Name: "srv", Command: "false"}
+			}
+			shield = fmt.Sprintf("\n[control]\nurl = %q\nname = \"laptop\"\naudit = false\n\n[agentshield]\nenabled = true\n", s.Stack.cpURL())
+			flags = []string{"--agent", a.Name, "--agent-key", a.KeyFile}
+			env["VEIL_PLANE_TOKEN"] = laptopToken
+		}
+		text := fmt.Sprintf("audit = %q\n%s\n[mcp]\npins = %q\n%s%s", filepath.Join(t.side, "wrap-audit.jsonl"), c.Policy, filepath.Join(t.side, "pins.json"), rs, shield)
 		os.WriteFile(wrap, []byte(text), 0o600)
 		cfg.Command = s.Veil
-		cfg.Args = []string{"-c", wrap, "mcp", "wrap", "--name", "srv", "--", s.FakeMCP}
+		cfg.Args = append([]string{"-c", wrap, "mcp", "wrap", "--name", "srv"}, flags...)
+		cfg.Args = append(cfg.Args, "--", s.FakeMCP)
 	}
 	return cfg
 }

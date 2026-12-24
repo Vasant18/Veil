@@ -6,6 +6,9 @@
 #
 #   scripts/attack.sh                 # the whole suite
 #   scripts/attack.sh -case rug       # the cases whose name has "rug" in it
+#
+# The AgentShield cases run too, on ports 17925 to 17928, with a real veilcp,
+# two real data planes and a fake MCP server that records what reaches it.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,4 +22,5 @@ trap 'rm -rf "$work"' EXIT
 (cd "$root" && cargo build -q --release -p veil)
 cd "$root/attack"
 go build -o "$work/fakemcp" ./cmd/fakemcp
-go run ./cmd/veil-attack -veil "$root/target/release/veil" -fakemcp "$work/fakemcp" "$@"
+(cd "$root/controlplane" && go build -o "$work/veilcp" ./cmd/veilcp)
+go run ./cmd/veil-attack -veil "$root/target/release/veil" -fakemcp "$work/fakemcp" -veilcp "$work/veilcp" "$@"
