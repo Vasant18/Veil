@@ -4,6 +4,8 @@
 //
 //	VEILCP_ADMIN_TOKEN=... veilcp -db veilcp.db -planes planes.txt
 //
+// With -issuer-key, agents can log in and get tokens (see docs/agentshield.md).
+//
 // planes.txt has one data plane a line, its name and its token:
 //
 //	laptop  3f9c...
@@ -26,6 +28,7 @@ import (
 
 	"github.com/Vasant18/veil/controlplane/server"
 	"github.com/Vasant18/veil/controlplane/store"
+	"github.com/Vasant18/veil/controlplane/token"
 )
 
 func main() {
@@ -35,6 +38,7 @@ func main() {
 	key := flag.String("tls-key", "", "TLS key file")
 	keep := flag.Duration("keep-audit", 30*24*time.Hour, "how long audit lines are kept")
 	planesFile := flag.String("planes", "planes.txt", "the data planes, one a line: name and token")
+	issuerKey := flag.String("issuer-key", "", "the file that holds the keys that sign agent tokens, made if missing; without it agent tokens are off")
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("veilcp: ")
@@ -54,6 +58,14 @@ func main() {
 		log.Fatalf("%v (the admin token is VEILCP_ADMIN_TOKEN)", err)
 	}
 	log.Printf("%d data planes in %s", len(planes), *planesFile)
+	if *issuerKey != "" {
+		iss, err := token.OpenIssuer(*issuerKey, time.Now())
+		if err != nil {
+			log.Fatal(err)
+		}
+		srv.SetIssuer(iss)
+		log.Printf("agent tokens on, signed with the keys in %s", *issuerKey)
+	}
 	tls := *cert != "" && *key != ""
 	if host, _, err := net.SplitHostPort(*listen); err == nil && !tls {
 		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
@@ -65,6 +77,9 @@ func main() {
 	defer stop()
 	go func() {
 		for {
+			if err := srv.Tidy(); err != nil {
+				log.Printf("tidying issuer keys: %v", err)
+			}
 			if n, err := st.Prune(ctx, *keep); err != nil && ctx.Err() == nil {
 				log.Printf("pruning audit: %v", err)
 			} else if n > 0 {

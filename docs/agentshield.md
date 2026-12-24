@@ -70,8 +70,11 @@ The agent proves who it is with its key. In return the control plane issues a
 short-lived token:
 
 1. The agent (its wrap) sends `POST /v1/agent/token` with
-   `{agent, key_id, time, nonce, scopes?, ttl?}`, signed with its private
-   key over the domain `"veil agent login v1\0"`.
+   `{agent, key_id, time_ms, nonce, scopes?, aud?, ttl_s?}`, signed with its
+   private key over the domain `"veil agent login v1\0"`. The body is
+   `{"request": <base64 of the request JSON>, "signature": <base64>}`: the
+   bytes are signed, not a structure, so two parsers cannot disagree about
+   what was signed. `aud` names the data planes the token may be used on.
 2. The control plane checks:
    - the key belongs to an active agent;
    - the time is within 60 seconds of its own;
@@ -80,7 +83,8 @@ short-lived token:
 3. It answers with a token: `v1.<claims>.<signature>`. The claims are
    base64url JSON, signed with the control plane's Ed25519 issuer key over
    `"veil agent token v1\0"`. They are `{iss, sub, roles, scopes, aud, iat,
-   exp, jti, kid}`.
+   exp, jti, kid, lk}`: `kid` is the issuer key that signed it and `lk` the
+   agent key that logged in for it. Removing that agent key ends the token.
 
 The lifetime is at most 15 minutes, and 5 by default. The wrap renews at
 two-thirds of it.
@@ -95,8 +99,18 @@ two-thirds of it.
 
   Both are checked on every call.
 - The issuer's public keys are at `GET /v1/agent/keys`, so an MCP server
-  that wants to can check a token itself. The issuer key can rotate. Old keys
-  are kept until the tokens they signed have expired.
+  that wants to can check a token itself. The issuer key can rotate
+  (`POST /v1/issuer/rotate`). A retired key keeps checking tokens for the
+  longest a token can live plus the login window, then its seed is erased from
+  the key file and only the public key stays, so old signatures (the decision
+  log's checkpoints) can still be checked.
+- The keys live in a file given to `veilcp -issuer-key` (made with mode 0600
+  if missing; a file others can read is refused). Without the flag agent
+  tokens are off and the token routes answer 501.
+- A login that fails before the agent has proved its key reads the same
+  whatever went wrong (unknown key, another agent's key, disabled agent, bad
+  signature), so it cannot be used to find out which agents exist. A key can
+  have at most 2000 logins in the last two minutes.
 
 ### Authorization policy (`controlplane/authz`)
 
@@ -270,6 +284,7 @@ Tests use WAYNE's scripted model. A real model key is read only from
 | `POST /v1/agent/token` | agent (signed request) | Log in, get a token |
 | `GET /v1/agent/keys` | anyone | Issuer public keys |
 | `POST /v1/tokens/{jti}/revoke` | admin | End one token |
+| `POST /v1/issuer/rotate` | admin | Make a new issuer key |
 | `POST /v1/authz/policies`, `GET /v1/authz/policies`, `POST /v1/authz/policies/{v}/activate`, `POST /v1/authz/dryrun` | admin | Authorization policy |
 | `POST /v1/plane/authorize` | data plane | Decide one call |
 | `GET /v1/plane/approvals/{id}?wait=` | data plane | Wait for an approval |
@@ -320,7 +335,7 @@ Tests use WAYNE's scripted model. A real model key is read only from
 | Part | Status |
 |---|---|
 | Agent registry and keys | done |
-| Token login, issue, verify, revoke, issuer key rotation | planned |
+| Token login, issue, verify, revoke, issuer key rotation | done |
 | Authorization policy and decisions | planned |
 | Risk score | planned |
 | Approvals | planned |

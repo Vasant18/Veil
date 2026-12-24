@@ -28,6 +28,7 @@ import (
 	"github.com/Vasant18/veil/controlplane/dryrun"
 	"github.com/Vasant18/veil/controlplane/policy"
 	"github.com/Vasant18/veil/controlplane/store"
+	"github.com/Vasant18/veil/controlplane/token"
 )
 
 const (
@@ -48,6 +49,11 @@ type Server struct {
 
 	mu      sync.Mutex
 	changed chan struct{} // closed when the active policy changes
+
+	issuer *token.Issuer
+	clock  func() time.Time
+	// scopeOK says whether an agent's roles grant a scope a login asks for.
+	scopeOK func(ctx context.Context, roles []string, scope string) bool
 }
 
 type planeCred struct {
@@ -105,6 +111,10 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /v1/agents/{name}/enable", s.setAgentStatus(agents.Active))
 	admin("POST /v1/agents/{name}/keys", s.addAgentKey)
 	admin("DELETE /v1/agents/{name}/keys/{kid}", s.removeAgentKey)
+	mux.HandleFunc("POST /v1/agent/token", s.login)
+	mux.HandleFunc("GET /v1/agent/keys", s.issuerKeys)
+	admin("POST /v1/tokens/{jti}/revoke", s.revokeToken)
+	admin("POST /v1/issuer/rotate", s.rotateIssuer)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return mux
 }
