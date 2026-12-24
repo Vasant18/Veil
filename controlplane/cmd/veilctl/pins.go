@@ -2,8 +2,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -25,6 +28,36 @@ import (
 //
 //	VEILCTL_STATE        a directory, default ~/.veilctl
 //	VEILCTL_ISSUER_KEYS  the pinned keys' file, default STATE/issuer-keys
+//
+// keyID names an issuer key in the protocol: 64 bits of a hash, enough to find
+// a key and not enough to trust one. A test can make two keys share one.
+var keyID = func(pub []byte) string { return token.KeyID(ed25519.PublicKey(pub)) }
+
+// fingerprint is the whole SHA-256 of a public key, what an operator compares
+// before trusting it.
+func fingerprint(pub []byte) string {
+	sum := sha256.Sum256(pub)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
+// grouped writes a fingerprint in eight groups of eight, to read aloud or
+// compare by eye.
+func grouped(fp string) string {
+	var parts []string
+	for i := 0; i < len(fp); i += 8 {
+		parts = append(parts, fp[i:i+8])
+	}
+	return strings.Join(parts, " ")
+}
+
+// normalFingerprint reads a fingerprint as typed, with or without the
+// grouping, and says whether it is a whole one.
+func normalFingerprint(s string) (string, bool) {
+	s = strings.ToUpper(strings.NewReplacer(" ", "", ":", "", "-", "").Replace(s))
+	raw, err := hex.DecodeString(s)
+	return s, err == nil && len(raw) == sha256.Size
+}
+
 func stateDir() (string, error) {
 	if d := os.Getenv("VEILCTL_STATE"); d != "" {
 		return d, nil
@@ -76,7 +109,7 @@ func loadPins() ([]token.PublicKey, error) {
 	}
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("no issuer key is pinned (%s): read the keys with `veilctl issuer keys`, compare them with the control plane's own record of them from somewhere else, then `veilctl issuer pin -confirm KEY_ID`", path)
+		return nil, fmt.Errorf("no issuer key is pinned (%s): read their fingerprints with `veilctl issuer pin`, compare them with a record the control plane cannot change, then `veilctl issuer pin -confirm FINGERPRINT`", path)
 	}
 	if err != nil {
 		return nil, err
@@ -94,8 +127,13 @@ func loadPins() ([]token.PublicKey, error) {
 			return nil, fmt.Errorf("%s: a line that is not \"KEY_ID PUBLIC_KEY\"", path)
 		}
 		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pub))
-		if err != nil || len(raw) != ed25519.PublicKeySize || token.KeyID(raw) != kid {
+		if err != nil || len(raw) != ed25519.PublicKeySize || keyID(raw) != kid {
 			return nil, fmt.Errorf("%s: key %s is not a public key with that id", path, clean(kid))
+		}
+		for _, k := range out {
+			if k.KID == kid {
+				return nil, fmt.Errorf("%s: two pinned keys share the id %s", path, clean(kid))
+			}
 		}
 		out = append(out, token.PublicKey{KID: kid, Public: strings.TrimSpace(pub)})
 	}
@@ -114,12 +152,14 @@ func (c *client) servedKeys() ([]token.PublicKey, error) {
 	return keys, json.Unmarshal(body, &keys)
 }
 
-// issuerPin is `veilctl issuer pin [-confirm KID,...]`. It shows the keys the
-// control plane serves and pins only the ones the operator names, which makes
-// them read the ids; nothing is pinned silently.
+// issuerPin is `veilctl issuer pin [-confirm FINGERPRINT,...]`. It shows the
+// keys the control plane serves, each with the whole SHA-256 of its public
+// key, and pins only the ones whose fingerprints the operator types, which
+// makes them read the fingerprints; nothing is pinned silently. The key id
+// the protocol uses is 64 bits and is not accepted.
 func issuerPin(c *client, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("issuer pin", flag.ContinueOnError)
-	confirm := fs.String("confirm", "", "the ids of the keys to trust, comma separated")
+	confirm := fs.String("confirm", "", "the SHA-256 fingerprints of the keys to trust, comma separated")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -127,24 +167,33 @@ func issuerPin(c *client, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	prints := map[string]token.PublicKey{}
+	var order []string
 	for _, k := range served {
 		raw, err := base64.StdEncoding.DecodeString(k.Public)
-		if err != nil || len(raw) != ed25519.PublicKeySize || token.KeyID(raw) != k.KID {
+		if err != nil || len(raw) != ed25519.PublicKeySize || keyID(raw) != k.KID {
 			return fmt.Errorf("the control plane served a key that does not match its id (%s)", clean(k.KID))
 		}
+		fp := fingerprint(raw)
+		prints[fp] = k
+		order = append(order, fp)
 	}
 	if *confirm == "" {
 		fmt.Fprintln(out, "The control plane serves these issuer keys:")
-		for _, k := range served {
-			fmt.Fprintf(out, "  %s\n", clean(k.KID))
+		for _, fp := range order {
+			fmt.Fprintf(out, "  %s  %s\n", clean(prints[fp].KID), grouped(fp))
 		}
-		fmt.Fprintln(out, "Compare them with a record the control plane cannot change, then trust them with:")
-		fmt.Fprintln(out, "  veilctl issuer pin -confirm KEY_ID[,KEY_ID...]")
+		fmt.Fprintln(out, "Compare the fingerprints with a record the control plane cannot change, then trust them with:")
+		fmt.Fprintln(out, "  veilctl issuer pin -confirm FINGERPRINT[,FINGERPRINT...]")
 		return nil
 	}
 	want := map[string]bool{}
-	for _, id := range strings.Split(*confirm, ",") {
-		want[strings.TrimSpace(id)] = true
+	for _, f := range strings.Split(*confirm, ",") {
+		fp, ok := normalFingerprint(f)
+		if !ok {
+			return fmt.Errorf("%q is not a whole SHA-256 fingerprint (64 hex digits); the short key id is not enough to trust a key", clean(strings.TrimSpace(f)))
+		}
+		want[fp] = true
 	}
 	have, err := loadPins()
 	if err != nil && !strings.HasPrefix(err.Error(), "no issuer key is pinned") {
@@ -152,30 +201,31 @@ func issuerPin(c *client, args []string, out io.Writer) error {
 	}
 	pinned := map[string]token.PublicKey{}
 	for _, k := range have {
-		pinned[k.KID] = k
+		raw, _ := base64.StdEncoding.DecodeString(k.Public)
+		pinned[fingerprint(raw)] = k
 	}
-	for _, k := range served {
-		if want[k.KID] {
-			pinned[k.KID] = k
-			delete(want, k.KID)
+	for fp := range want {
+		k, ok := prints[fp]
+		if !ok {
+			return fmt.Errorf("the control plane does not serve a key with fingerprint %s; nothing was pinned", grouped(fp))
 		}
+		pinned[fp] = k
 	}
-	if len(want) > 0 {
-		names := make([]string, 0, len(want))
-		for id := range want {
-			names = append(names, clean(id))
+	kids := map[string]bool{}
+	for _, k := range pinned {
+		if kids[k.KID] {
+			return fmt.Errorf("two keys share the id %s; nothing was pinned", clean(k.KID))
 		}
-		sort.Strings(names)
-		return fmt.Errorf("the control plane does not serve key(s) %s; nothing was pinned", strings.Join(names, ", "))
+		kids[k.KID] = true
 	}
-	ids := make([]string, 0, len(pinned))
-	for id := range pinned {
-		ids = append(ids, id)
+	fps := make([]string, 0, len(pinned))
+	for fp := range pinned {
+		fps = append(fps, fp)
 	}
-	sort.Strings(ids)
+	sort.Strings(fps)
 	var b strings.Builder
-	for _, id := range ids {
-		fmt.Fprintf(&b, "%s %s\n", id, pinned[id].Public)
+	for _, fp := range fps {
+		fmt.Fprintf(&b, "%s %s\n", pinned[fp].KID, pinned[fp].Public)
 	}
 	path, err := pinsPath()
 	if err != nil {
@@ -184,8 +234,30 @@ func issuerPin(c *client, args []string, out io.Writer) error {
 	if err := writeFile(path, []byte(b.String())); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "pinned %d issuer key(s) in %s: %s\n", len(ids), path, strings.Join(ids, ", "))
+	fmt.Fprintf(out, "pinned %d issuer key(s) in %s\n", len(fps), path)
+	for _, fp := range fps {
+		fmt.Fprintf(out, "  %s  %s\n", pinned[fp].KID, grouped(fp))
+	}
 	return nil
+}
+
+// pinnedKey finds the pinned key whose public key is exactly this one. Keys
+// are compared by their bytes: an id that matches proves nothing.
+func pinnedKey(pins []token.PublicKey, served token.PublicKey) (found bool, sameID bool) {
+	want, err := base64.StdEncoding.DecodeString(served.Public)
+	if err != nil {
+		return false, false
+	}
+	for _, p := range pins {
+		have, err := base64.StdEncoding.DecodeString(p.Public)
+		if err == nil && bytes.Equal(have, want) {
+			return true, true
+		}
+		if p.KID == served.KID {
+			sameID = true
+		}
+	}
+	return false, sameID
 }
 
 // seen is the newest checkpoint this machine has verified.

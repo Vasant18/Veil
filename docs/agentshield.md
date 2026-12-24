@@ -348,17 +348,24 @@ replaced and long strings cut.
   it checks.** A control plane that rewrote its log could serve keys of its own
   that make the rewrite verify, so veilctl trusts only issuer keys pinned on the
   machine it runs on (`VEILCTL_STATE`, default `~/.veilctl`; the file can be
-  moved with `VEILCTL_ISSUER_KEYS`). `veilctl issuer pin` lists what the control
-  plane serves and pins nothing; `veilctl issuer pin -confirm KEY_ID[,KEY_ID]`
-  pins exactly the ids named, so the operator reads them first, ideally against
-  a record the control plane cannot change. A served key that is not pinned, or
-  that has a pinned key's id with a different public key, fails the verification
-  with the way to pin it if it was rotated on purpose. Each successful
-  verification keeps the newest checkpoint (number and head hash) in
+  moved with `VEILCTL_ISSUER_KEYS`). A key is pinned by the whole SHA-256 of
+  its public key, not by the 64-bit key id the protocol uses to find a key.
+  `veilctl issuer pin` lists what the control plane serves with each full
+  fingerprint, grouped to compare, and pins nothing; `veilctl issuer pin
+  -confirm FINGERPRINT[,FINGERPRINT]` pins exactly the keys whose whole
+  fingerprints are typed (a key id or part of a fingerprint is refused), so the
+  operator reads them first, ideally against a record the control plane cannot
+  change. The pin file keeps the whole public key and every verification
+  compares the served key's bytes to it, never its id: a served key that is not
+  pinned, or that has a pinned key's id and other bytes, fails the verification.
+  If it was rotated on purpose, compare its fingerprint and pin it. Each
+  successful verification keeps the newest checkpoint (number and head hash) in
   `last-checkpoint.json`; the next one fails when the log no longer holds that
   record unchanged, when the newest checkpoint is older, or when no checkpoints
-  come back at all. A log with no checkpoint yet verifies with a loud warning
-  that nothing anchors it.
+  come back at all. The log must also start at record 1 linked to the genesis
+  value: one with its beginning dropped and the rest relinked does not pass for
+  the whole log. A log with no checkpoint yet verifies with a loud warning that
+  nothing anchors it.
 - **Stronger, not built:** copy each checkpoint to a store the control plane
   cannot rewrite (an append-only object store, or another machine's log) as it
   is signed, and verify against that copy. Pinning on one operator's machine

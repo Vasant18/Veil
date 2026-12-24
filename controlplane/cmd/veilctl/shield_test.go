@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -85,17 +86,17 @@ func start(t *testing.T) *env {
 // compared them would.
 func (e *env) pin(t *testing.T) []string {
 	t.Helper()
-	var ids []string
+	var kids, prints []string
 	for _, l := range strings.Split(mustCtl(t, "issuer", "pin"), "\n") {
-		if strings.HasPrefix(l, "  ") && !strings.Contains(l, "veilctl") {
-			ids = append(ids, strings.TrimSpace(l))
+		if f := strings.Fields(l); strings.HasPrefix(l, "  ") && len(f) == 9 {
+			kids, prints = append(kids, f[0]), append(prints, strings.Join(f[1:], " "))
 		}
 	}
-	if len(ids) == 0 {
+	if len(kids) == 0 {
 		t.Fatal("no issuer keys to pin")
 	}
-	mustCtl(t, "issuer", "pin", "-confirm", strings.Join(ids, ","))
-	return ids
+	mustCtl(t, "issuer", "pin", "-confirm", strings.Join(prints, ","))
+	return kids
 }
 
 func ctl(t *testing.T, args ...string) (string, error) {
@@ -543,8 +544,26 @@ func TestTheLogIsCheckedAgainstKeysPinnedHereAndNotAgainstTheOnesTheServerOffers
 	if _, err := ctl(t, "decisions", "verify"); err == nil {
 		t.Error("looking at the keys pinned them")
 	}
-	if _, err := ctl(t, "issuer", "pin", "-confirm", "0000000000000000"); err == nil || !strings.Contains(err.Error(), "does not serve") {
+	if _, err := ctl(t, "issuer", "pin", "-confirm", strings.Repeat("00", 32)); err == nil || !strings.Contains(err.Error(), "does not serve") {
 		t.Errorf("%v", err)
+	}
+	// The 64-bit key id is not enough to trust a key, whole or in part.
+	var kid, fp string
+	for _, l := range strings.Split(out, "\n") {
+		if f := strings.Fields(l); strings.HasPrefix(l, "  ") && len(f) == 9 {
+			kid, fp = f[0], strings.Join(f[1:], "")
+		}
+	}
+	for _, bad := range []string{kid, fp[:32], fp + "00", "not hex"} {
+		if _, err := ctl(t, "issuer", "pin", "-confirm", bad); err == nil || !strings.Contains(err.Error(), "whole SHA-256 fingerprint") {
+			t.Errorf("-confirm %q: %v", bad, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(os.Getenv("VEILCTL_STATE"), "issuer-keys")); err == nil {
+		t.Error("a refused confirmation pinned a key")
+	}
+	if !regexp.MustCompile(`(?m)^  ` + kid + `  ([0-9A-F]{8} ){7}[0-9A-F]{8}$`).MatchString(out) {
+		t.Errorf("the whole fingerprint is not shown, grouped:\n%s", out)
 	}
 	ids := e.pin(t)
 	path := filepath.Join(os.Getenv("VEILCTL_STATE"), "issuer-keys")
@@ -804,6 +823,7 @@ func TestAPinnedKeyFileThatIsDamagedIsRefused(t *testing.T) {
 		"a line with no key":             ids[0] + "\n",
 		"a key that is not base64":       ids[0] + " ???\n",
 		"nothing but comments and blank": "# none\n\n",
+		"two keys with one id":           ids[0] + " " + pub + "\n" + ids[0] + " " + pub + "\n",
 	} {
 		os.WriteFile(path, []byte(text), 0o600)
 		if _, err := ctl(t, "decisions", "verify"); err == nil {
@@ -828,5 +848,169 @@ func TestEveryThingPrintedIsCleanedEvenWhenAFieldForgotToBe(t *testing.T) {
 	}
 	if got := out.String(); strings.ContainsAny(got, "\x1b‮⁦​\r") || !strings.Contains(got, "é日本") || !strings.Contains(got, "line\nnext\tcol") {
 		t.Errorf("%q", got)
+	}
+}
+
+// A pin is the key, not its 64-bit id: a key that has the same id and other
+// bytes is not the pinned key. The test makes ids collide, which cannot be
+// done with real keys at this cost.
+func TestAKeyThatSharesAnIdWithAPinnedKeyIsNotThePinnedKey(t *testing.T) {
+	e := start(t)
+	e.registered(t)
+	kids := e.pin(t)
+	pins, err := loadPins()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := make([]byte, 32)
+	other[0] = 9
+	for name, served := range map[string]token.PublicKey{
+		"the same id, other bytes": {KID: kids[0], Public: base64.StdEncoding.EncodeToString(other)},
+		"another id":               {KID: "ffffffffffffffff", Public: base64.StdEncoding.EncodeToString(other)},
+	} {
+		if found, _ := pinnedKey(pins, served); found {
+			t.Errorf("%s: satisfied a pin", name)
+		}
+	}
+	if found, same := pinnedKey(pins, pins[0]); !found || !same {
+		t.Error("the pinned key itself did not match")
+	}
+	// Pinning by a colliding id is refused too: two keys cannot share one.
+	old := keyID
+	defer func() { keyID = old }()
+	keyID = func([]byte) string { return kids[0] }
+	forged := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode([]map[string]any{{"kid": kids[0], "public": base64.StdEncoding.EncodeToString(other)}})
+	}))
+	defer forged.Close()
+	t.Setenv("VEILCTL_URL", forged.URL)
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "different public key") {
+		t.Errorf("a key with a pinned id verified: %v", err)
+	}
+	fp := strings.Join(strings.Fields(fingerprintOf(other)), "")
+	if _, err := ctl(t, "issuer", "pin", "-confirm", fp); err == nil || !strings.Contains(err.Error(), "share the id") {
+		t.Errorf("a key with a pinned id was pinned beside it: %v", err)
+	}
+}
+
+func fingerprintOf(pub []byte) string { return fingerprint(pub) }
+
+// serving is a control plane whose log pages and checkpoints are rewritten on
+// the way out, over a real one whose keys and records they come from.
+func (e *env) serving(t *testing.T, page func(decisionPage) decisionPage, cps func([]decisions.Checkpoint) []decisions.Checkpoint) {
+	t.Helper()
+	target, _ := url.Parse(e.url)
+	p := httputil.NewSingleHostReverseProxy(target)
+	p.ModifyResponse = func(r *http.Response) error {
+		body, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		switch r.Request.URL.Path {
+		case "/v1/decisions":
+			var pg decisionPage
+			if json.Unmarshal(body, &pg) == nil {
+				body, _ = json.Marshal(page(pg))
+			}
+		case "/v1/decisions/checkpoints":
+			var list []decisions.Checkpoint
+			if json.Unmarshal(body, &list) == nil {
+				body, _ = json.Marshal(cps(list))
+			}
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.ContentLength = int64(len(body))
+		r.Header.Set("Content-Length", fmt.Sprint(len(body)))
+		return nil
+	}
+	ts := httptest.NewServer(p)
+	t.Cleanup(ts.Close)
+	t.Setenv("VEILCTL_URL", ts.URL)
+}
+
+func TestALogWithItsStartDroppedOrItsEndCutIsNotAccepted(t *testing.T) {
+	e := start(t)
+	key := e.registered(t)
+	tok := strings.TrimSpace(mustCtl(t, "agent", "token", "-agent", "finance-agent", "-key", key))
+	for i := 0; i < 3; i++ {
+		e.authorize(t, tok, "files", "read_file", `{}`)
+	}
+	mustCtl(t, "decisions", "checkpoint")
+	e.authorize(t, tok, "files", "read_file", `{}`)
+	e.authorize(t, tok, "files", "read_file", `{}`)
+	mustCtl(t, "decisions", "checkpoint")
+	e.pin(t)
+	real := e.url
+	mustCtl(t, "decisions", "verify")
+	var kept seen
+	raw, _ := os.ReadFile(filepath.Join(os.Getenv("VEILCTL_STATE"), "last-checkpoint.json"))
+	json.Unmarshal(raw, &kept)
+	if kept.Seq < 8 {
+		t.Fatalf("%+v", kept)
+	}
+
+	// The first records dropped, the rest relinked from nothing and rehashed,
+	// and no checkpoint served that would give it away.
+	e.serving(t, func(p decisionPage) decisionPage {
+		var out []decisions.Record
+		prev := ""
+		for _, r := range p.Records[4:] {
+			r.Prev = prev
+			r.Hash = decisions.Hash(r.Seq, r.Prev, r.TimeMs, r.Kind, r.Body)
+			prev = r.Hash
+			out = append(out, r)
+		}
+		p.Records = out
+		return p
+	}, func([]decisions.Checkpoint) []decisions.Checkpoint { return nil })
+	pinsFile := filepath.Join(os.Getenv("VEILCTL_STATE"), "issuer-keys")
+	t.Setenv("VEILCTL_ISSUER_KEYS", pinsFile)
+	t.Setenv("VEILCTL_STATE", t.TempDir()) // nothing seen before: only the start can give it away
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "does not start at its first record") {
+		t.Errorf("a log with its start dropped: %v", err)
+	}
+
+	// The tail cut off below the checkpoint this machine saved, with the
+	// checkpoints cut to match: nothing in what is served is inconsistent
+	// except that it is shorter than what was verified before.
+	t.Setenv("VEILCTL_URL", real)
+	stateDir := filepath.Join(e.dir, "state")
+	t.Setenv("VEILCTL_STATE", stateDir)
+	e.serving(t, func(p decisionPage) decisionPage {
+		var out []decisions.Record
+		for _, r := range p.Records {
+			if r.Seq <= kept.Seq-3 {
+				out = append(out, r)
+			}
+		}
+		p.Records = out
+		return p
+	}, func(l []decisions.Checkpoint) []decisions.Checkpoint {
+		var out []decisions.Checkpoint
+		for _, c := range l {
+			if c.Seq <= kept.Seq-3 {
+				out = append(out, c)
+			}
+		}
+		return out
+	})
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "cut back") {
+		t.Errorf("a truncated log: %v", err)
+	}
+	// Cut to the same length, but with every checkpoint hidden.
+	e.serving(t, func(p decisionPage) decisionPage {
+		var out []decisions.Record
+		for _, r := range p.Records {
+			if r.Seq <= kept.Seq-3 {
+				out = append(out, r)
+			}
+		}
+		p.Records = out
+		return p
+	}, func([]decisions.Checkpoint) []decisions.Checkpoint { return nil })
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "no checkpoints") {
+		t.Errorf("a truncated log with its checkpoints hidden: %v", err)
+	}
+	// And the saved checkpoint is where it was.
+	if raw2, _ := os.ReadFile(filepath.Join(stateDir, "last-checkpoint.json")); !bytes.Equal(raw, raw2) {
+		t.Errorf("a failed verification moved the saved checkpoint: %s", raw2)
 	}
 }

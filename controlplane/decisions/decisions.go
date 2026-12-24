@@ -86,6 +86,13 @@ type KeySet map[string]ed25519.PublicKey
 // records means they were cut short, when atEnd says the records run to the
 // head.
 func Verify(records []Record, prev string, checkpoints []Checkpoint, keys KeySet, atEnd bool) error {
+	// With no link given the stretch claims to be the whole log from its
+	// start, and then it starts at the first record, linked to the genesis
+	// value: a log with its beginning dropped does not pass for one.
+	fromStart := prev == ""
+	if fromStart && len(records) > 0 && (records[0].Seq != 1 || records[0].Prev != Genesis) {
+		return fmt.Errorf("the log does not start at its first record: it begins at record %d", records[0].Seq)
+	}
 	if len(records) > 0 && records[0].Seq == 1 {
 		prev = Genesis
 	}
@@ -118,11 +125,15 @@ func Verify(records []Record, prev string, checkpoints []Checkpoint, keys KeySet
 		if !ok || err != nil || !ed25519.Verify(pub, append([]byte(checkpointDomain), CheckpointMessage(c.Seq, c.Head, c.TimeMs)...), sig) {
 			return fmt.Errorf("checkpoint %d is not signed by an issuer key", c.Seq)
 		}
-		if h, ok := byseq[c.Seq]; ok && h != c.Head {
+		h, ok := byseq[c.Seq]
+		if ok && h != c.Head {
 			return fmt.Errorf("record %d does not match the checkpoint signed for it: the log was rewritten from there", c.Seq)
 		}
 		if atEnd && c.Seq > last {
 			return fmt.Errorf("checkpoint %d is signed but the log ends at record %d: the log was cut short", c.Seq, last)
+		}
+		if !ok && fromStart && atEnd {
+			return fmt.Errorf("checkpoint %d names a record the log does not have", c.Seq)
 		}
 	}
 	return nil

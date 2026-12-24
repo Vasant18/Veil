@@ -891,19 +891,18 @@ func decisionsVerify(c *client, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	pinned := map[string]string{}
-	for _, k := range pins {
-		pinned[k.KID] = k.Public
-	}
 	served, err := c.servedKeys()
 	if err != nil {
 		return err
 	}
 	for _, k := range served {
-		if pub, ok := pinned[k.KID]; !ok {
-			return fmt.Errorf("the control plane serves an issuer key (%s) that is not pinned here: if it was rotated on purpose, pin it with `veilctl issuer pin -confirm %s`; if not, do not trust this log", clean(k.KID), clean(k.KID))
-		} else if pub != k.Public {
-			return fmt.Errorf("the control plane serves key %s with a different public key than the one pinned here", clean(k.KID))
+		found, sameID := pinnedKey(pins, k)
+		switch {
+		case found:
+		case sameID:
+			return fmt.Errorf("the control plane serves key %s with a different public key than the one pinned here: do not trust this log", clean(k.KID))
+		default:
+			return fmt.Errorf("the control plane serves an issuer key (%s) that is not pinned here: if it was rotated on purpose, compare its fingerprint and pin it with `veilctl issuer pin`; if not, do not trust this log", clean(k.KID))
 		}
 	}
 	prev, err := loadSeen()

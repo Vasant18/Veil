@@ -100,6 +100,53 @@ func TestForgedRecordsThatLinkAreStillCaught(t *testing.T) {
 	}
 }
 
+// relinked is the log from record from on, as a control plane that dropped
+// the start of it would serve it: relinked to start from nothing, and every
+// hash recomputed so the chain holds together.
+func relinked(recs []Record, from int, prev string) []Record {
+	out := make([]Record, 0, len(recs)-from)
+	for _, r := range recs[from:] {
+		r.Prev = prev
+		r.Hash = Hash(r.Seq, r.Prev, r.TimeMs, r.Kind, r.Body)
+		prev = r.Hash
+		out = append(out, r)
+	}
+	return out
+}
+
+func TestALogWithItsStartDroppedDoesNotPassForTheWholeLog(t *testing.T) {
+	iss, keys := newIssuer()
+	recs := chain(10)
+	cps := []Checkpoint{iss.checkpoint(recs[2], 3000), iss.checkpoint(recs[9], 9000)}
+	for name, stretch := range map[string][]Record{
+		"relinked to nothing":     relinked(recs, 4, ""),
+		"relinked to the genesis": relinked(recs, 4, Genesis),
+	} {
+		if err := Verify(stretch, "", nil, nil, true); err == nil || !strings.Contains(err.Error(), "does not start at its first record") {
+			t.Errorf("%s: %v", name, err)
+		}
+		// And with checkpoints, one of which names a record that was dropped.
+		if err := Verify(stretch, "", cps, keys, true); err == nil {
+			t.Errorf("%s with checkpoints: still verifies", name)
+		}
+	}
+	// A first record numbered 1 whose link is not the genesis value is no start either.
+	bad := chain(3)
+	bad[0].Prev = "ab"
+	bad[0].Hash = Hash(bad[0].Seq, bad[0].Prev, bad[0].TimeMs, bad[0].Kind, bad[0].Body)
+	if err := Verify(relinked(bad, 0, "ab"), "", nil, nil, true); err == nil {
+		t.Error("a first record that is not linked to the genesis verifies")
+	}
+	// A page from the middle, given the link before it, is still fine.
+	if err := Verify(recs[4:], recs[3].Hash, cps[1:], keys, true); err != nil {
+		t.Errorf("a stretch from the middle: %v", err)
+	}
+	// A checkpoint that names a record the whole log does not have.
+	if err := Verify(recs, "", []Checkpoint{iss.checkpoint(Record{Seq: 0, Hash: recs[0].Hash}, 1)}, keys, true); err == nil {
+		t.Error("a checkpoint for record 0")
+	}
+}
+
 func TestARewrittenTailIsCaughtByACheckpointSignedBeforeIt(t *testing.T) {
 	iss, keys := newIssuer()
 	recs := chain(10)
