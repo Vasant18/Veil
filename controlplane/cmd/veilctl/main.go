@@ -9,6 +9,9 @@
 //	veilctl audit -kind mcp -action blocked -since 24h
 //	veilctl dryrun veil-policy.toml -since 24h
 //
+// With AgentShield on, see the commands in shield.go: agents, keys, tokens,
+// the authorization policy, approvals and the decision log.
+//
 // The control plane's address and admin token come from VEILCTL_URL
 // (default http://127.0.0.1:8790) and VEILCTL_TOKEN.
 package main
@@ -40,7 +43,8 @@ func main() {
 	}
 }
 
-const usage = `usage: veilctl policy check|push|list|show|activate ... | planes | audit [flags] | dryrun FILE [flags]`
+const usage = `usage: veilctl policy check|push|list|show|activate ... | planes | audit [flags] | dryrun FILE [flags]
+       veilctl agent ... | token revoke | issuer ... | authz ... | approvals | approve | deny | decisions ...  (AgentShield; veilctl agent for the list)`
 
 type client struct {
 	base  string
@@ -97,9 +101,26 @@ func run(args []string, out io.Writer) error {
 	case "planes":
 		return planes(out)
 	case "audit":
+		if len(args) == 2 && args[1] == "claimed" {
+			return claimedCmd(out)
+		}
 		return audit(args[1:], out)
 	case "dryrun":
 		return dryrun(args[1:], out)
+	case "agent":
+		return agentCmd(args[1:], out)
+	case "token":
+		return tokenCmd(args[1:], out)
+	case "issuer":
+		return issuerCmd(args[1:], out)
+	case "authz":
+		return authzCmd(args[1:], out)
+	case "approvals":
+		return approvalsCmd(args[1:], out)
+	case "approve", "deny":
+		return answerCmd(args[0], args[1:], out)
+	case "decisions":
+		return decisionsCmd(args[1:], out)
 	}
 	return errors.New(usage)
 }
@@ -234,7 +255,7 @@ func fileArg(fs *flag.FlagSet, args []string) (string, error) {
 // name, a model, an error) could otherwise carry control sequences.
 func clean(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return '?'
 		}
 		return r

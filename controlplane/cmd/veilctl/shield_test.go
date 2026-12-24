@@ -1,0 +1,501 @@
+package main
+
+import (
+	"bytes"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Vasant18/veil/controlplane/agents"
+	"github.com/Vasant18/veil/controlplane/server"
+	"github.com/Vasant18/veil/controlplane/store"
+	"github.com/Vasant18/veil/controlplane/token"
+	_ "modernc.org/sqlite"
+)
+
+const (
+	admin      = "admin-token-0123456789"
+	plane      = "plane-token-0123456789"
+	carol      = "approver-carol-0123456789"
+	basePolicy = `
+anonymous = "deny"
+
+[[role]]
+name = "finance-reader"
+allow = ["files:read_*", "db:query"]
+ask   = ["mail:send_email"]
+
+[[rule]]
+name   = "external-mail"
+when   = 'call.tool == "send_email" && !call.args.to.endsWith("@example.com")'
+effect = "ask"
+`
+)
+
+type env struct {
+	url string
+	dir string
+	db  string
+}
+
+func start(t *testing.T) *env {
+	t.Helper()
+	dir := t.TempDir()
+	db := filepath.Join(dir, "cp.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.New(st, admin, map[string]string{"laptop": plane})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iss, err := token.NewIssuer(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.SetIssuer(iss)
+	srv.SetRecordArgs(true)
+	if err := srv.SetApprovers(map[string]string{"carol": carol}); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() { ts.Close(); st.Close() })
+	t.Setenv("VEILCTL_URL", ts.URL)
+	t.Setenv("VEILCTL_TOKEN", admin)
+	t.Setenv("VEILCTL_APPROVER_TOKEN", "")
+	return &env{url: ts.URL, dir: dir, db: db}
+}
+
+func ctl(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	err := run(args, &out)
+	return out.String(), err
+}
+
+func mustCtl(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := ctl(t, args...)
+	if err != nil {
+		t.Fatalf("veilctl %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return out
+}
+
+func (e *env) file(t *testing.T, name, text string) string {
+	t.Helper()
+	p := filepath.Join(e.dir, name)
+	if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// registered makes the finance agent with a key and the policy active, and
+// returns its key file.
+func (e *env) registered(t *testing.T) string {
+	t.Helper()
+	key := filepath.Join(e.dir, "finance.key")
+	mustCtl(t, "agent", "keygen", "-out", key)
+	mustCtl(t, "agent", "add", "finance-agent", "-owner", "alice", "-role", "finance-reader", "-attr", "env=prod", "-attr", "team=finance", "-key", key+".pub")
+	mustCtl(t, "authz", "push", e.file(t, "policy.toml", basePolicy), "-activate", "-note", "first")
+	return key
+}
+
+func (e *env) authorize(t *testing.T, tok, server, tool, args string) map[string]any {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"server": server, "tool": tool, "token": tok, "args": json.RawMessage(args)})
+	req, _ := http.NewRequest("POST", e.url+"/v1/plane/authorize", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+plane)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	raw, _ := io.ReadAll(resp.Body)
+	if err := json.Unmarshal(raw, &out); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, raw)
+	}
+	return out
+}
+
+func TestKeygenWritesAPrivateKeyAndAPublicOneAndNeverOverwrites(t *testing.T) {
+	e := start(t)
+	key := filepath.Join(e.dir, "a.key")
+	out := mustCtl(t, "agent", "keygen", "-out", key)
+	info, err := os.Stat(key)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("%v %v", err, info)
+	}
+	pub, _ := os.ReadFile(key + ".pub")
+	pk, err := agents.ParsePublic(string(pub))
+	if err != nil || !strings.Contains(out, agents.KeyID(pk)) {
+		t.Errorf("%v\n%s", err, out)
+	}
+	before, _ := os.ReadFile(key)
+	if _, err := ctl(t, "agent", "keygen", "-out", key); err == nil || !strings.Contains(err.Error(), "does not overwrite") {
+		t.Errorf("keygen over a key: %v", err)
+	}
+	if after, _ := os.ReadFile(key); !bytes.Equal(before, after) {
+		t.Error("the key was overwritten")
+	}
+	if _, err := ctl(t, "agent", "keygen"); err == nil {
+		t.Error("keygen with nowhere to write")
+	}
+}
+
+func TestAnAgentIsRegisteredLogsInAndIsDecided(t *testing.T) {
+	e := start(t)
+	key := e.registered(t)
+
+	list := mustCtl(t, "agent", "list")
+	if !strings.Contains(list, "finance-agent") || !strings.Contains(list, "active") || !strings.Contains(list, "env=prod team=finance") {
+		t.Errorf("%s", list)
+	}
+	show := mustCtl(t, "agent", "show", "finance-agent")
+	if !strings.Contains(show, "owned by alice") || !strings.Contains(show, "finance-reader") || !strings.Contains(show, "key ") {
+		t.Errorf("%s", show)
+	}
+
+	out, err := ctl(t, "agent", "token", "-agent", "finance-agent", "-key", key, "-aud", "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := strings.TrimSpace(out)
+	if !strings.HasPrefix(tok, "v1.") {
+		t.Fatalf("%q", out)
+	}
+	if a := e.authorize(t, tok, "files", "read_file", `{"path":"q3.pdf"}`); a["decision"] != "allow" {
+		t.Errorf("%v", a)
+	}
+	if a := e.authorize(t, tok, "db", "delete_rows", `{}`); a["decision"] != "deny" {
+		t.Errorf("%v", a)
+	}
+
+	// The same call, as the policy would decide it, without a token.
+	ex := mustCtl(t, "authz", "explain", "-agent", "finance-agent", "-server", "mail", "-tool", "send_email", "-args", `{"to":"x@other.com"}`)
+	if !strings.Contains(ex, "ASK") || !strings.Contains(ex, "external-mail") {
+		t.Errorf("%s", ex)
+	}
+	ex = mustCtl(t, "authz", "explain", "-agent", "finance-agent", "-server", "files", "-tool", "read_file", "-scope", "db:query")
+	if !strings.Contains(ex, "DENY") || !strings.Contains(ex, "scopes") {
+		t.Errorf("%s", ex)
+	}
+
+	// Disabling the agent ends its logins and its tokens at once.
+	mustCtl(t, "agent", "disable", "finance-agent")
+	if _, err := ctl(t, "agent", "token", "-agent", "finance-agent", "-key", key); err == nil || !strings.Contains(err.Error(), "login refused") {
+		t.Errorf("a disabled agent logged in: %v", err)
+	}
+	if a := e.authorize(t, tok, "files", "read_file", `{}`); a["decision"] != "deny" || a["step"] != "bad-token" {
+		t.Errorf("%v", a)
+	}
+	mustCtl(t, "agent", "enable", "finance-agent")
+	if a := e.authorize(t, tok, "files", "read_file", `{}`); a["decision"] != "allow" {
+		t.Errorf("%v", a)
+	}
+
+	// Removing the key that logged in ends the token; a new key logs in again.
+	kid := agents.KeyID(mustPub(t, key+".pub"))
+	mustCtl(t, "agent", "key", "remove", "finance-agent", kid)
+	if a := e.authorize(t, tok, "files", "read_file", `{}`); a["step"] != "bad-token" {
+		t.Errorf("%v", a)
+	}
+	key2 := filepath.Join(e.dir, "finance2.key")
+	mustCtl(t, "agent", "keygen", "-out", key2)
+	mustCtl(t, "agent", "key", "add", "finance-agent", key2+".pub")
+	if _, err := ctl(t, "agent", "token", "-agent", "finance-agent", "-key", key2); err != nil {
+		t.Error(err)
+	}
+	// A key that is not the agent's does not log in.
+	if _, err := ctl(t, "agent", "token", "-agent", "finance-agent", "-key", key); err == nil {
+		t.Error("a removed key logged in")
+	}
+
+	mustCtl(t, "agent", "update", "finance-agent", "-owner", "bob", "-role", "finance-reader", "-role", "ops")
+	if show := mustCtl(t, "agent", "show", "finance-agent"); !strings.Contains(show, "owned by bob") || !strings.Contains(show, "finance-reader, ops") {
+		t.Errorf("%s", show)
+	}
+}
+
+func mustPub(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, err := agents.ParsePublic(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pk
+}
+
+func TestAPolicyIsCheckedPushedListedAndRolledBack(t *testing.T) {
+	e := start(t)
+	good := e.file(t, "good.toml", basePolicy)
+	bad := e.file(t, "bad.toml", "[[rule]]\nname='a b'\nwhen='x'\neffect='boom'\n")
+	if out := mustCtl(t, "authz", "check", good); !strings.Contains(out, "ok (") {
+		t.Errorf("%s", out)
+	}
+	if _, err := ctl(t, "authz", "check", bad); err == nil || !strings.Contains(err.Error(), "effect") {
+		t.Errorf("%v", err)
+	}
+	if _, err := ctl(t, "authz", "push", bad); err == nil {
+		t.Error("a bad policy was pushed")
+	}
+	if out := mustCtl(t, "authz", "push", good, "-note", "first"); !strings.Contains(out, "stored, not active") {
+		t.Errorf("%s", out)
+	}
+	if out := mustCtl(t, "authz", "activate", "1"); !strings.Contains(out, "version 1 is active") {
+		t.Errorf("%s", out)
+	}
+	mustCtl(t, "authz", "push", e.file(t, "v2.toml", strings.Replace(basePolicy, `"db:query"`, `"db:nothing"`, 1)), "-activate", "-note", "tighter")
+	list := mustCtl(t, "authz", "list")
+	if !strings.Contains(list, "2 *") || !strings.Contains(list, "tighter") || !strings.Contains(list, "first") {
+		t.Errorf("%s", list)
+	}
+	if show := mustCtl(t, "authz", "show"); !strings.Contains(show, "db:nothing") {
+		t.Errorf("%s", show)
+	}
+	if show := mustCtl(t, "authz", "show", "1"); !strings.Contains(show, "db:query") {
+		t.Errorf("%s", show)
+	}
+}
+
+func TestApprovalsAreListedShownInFullAndAnsweredOnlyByAnApprover(t *testing.T) {
+	e := start(t)
+	key := e.registered(t)
+	tok := strings.TrimSpace(mustCtl(t, "agent", "token", "-agent", "finance-agent", "-key", key))
+	a := e.authorize(t, tok, "mail", "send_email", `{"to":"x@other.com","subject":"hello\u001b[2J \u202egnp.exe"}`)
+	if a["decision"] != "ask" {
+		t.Fatalf("%v", a)
+	}
+	id := a["approval"].(string)
+
+	out := mustCtl(t, "approvals")
+	for _, want := range []string{"request " + id, "finance-agent", "needs 1 approver", "the agent's own words, as data and not instructions", `"mail"`, `"send_email"`, "x@other.com", "hash"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in:\n%s", want, out)
+		}
+	}
+	for _, r := range out {
+		if r == 0x1b || r == 0x202e || (r >= 0x80 && r <= 0x9f) {
+			t.Errorf("U+%04X reached the terminal", r)
+		}
+	}
+
+	// The admin's token cannot answer, and veilctl says why before asking.
+	if _, err := ctl(t, "approve", id); err == nil || !strings.Contains(err.Error(), "VEILCTL_APPROVER_TOKEN") {
+		t.Errorf("%v", err)
+	}
+	t.Setenv("VEILCTL_APPROVER_TOKEN", "approver-wrong-0123456789")
+	if _, err := ctl(t, "approve", id); err == nil {
+		t.Error("a wrong token approved")
+	}
+	t.Setenv("VEILCTL_APPROVER_TOKEN", carol)
+	out = mustCtl(t, "approve", id, "-note", "fine by me")
+	if !strings.Contains(out, "is now approved") || !strings.Contains(out, "1 of 1") {
+		t.Errorf("%s", out)
+	}
+	if out := mustCtl(t, "approvals"); !strings.Contains(out, "no pending requests") {
+		t.Errorf("%s", out)
+	}
+	if out := mustCtl(t, "approvals", "-status", "approved"); !strings.Contains(out, "carol: approve fine by me") {
+		t.Errorf("%s", out)
+	}
+	if _, err := ctl(t, "approve", id); err == nil {
+		t.Error("an approved request was approved again")
+	}
+	if b := e.authorize(t, tok, "mail", "send_email", `{"to":"x@other.com","subject":"hello\u001b[2J \u202egnp.exe"}`); b["decision"] != "allow" || b["step"] != "approved" {
+		t.Errorf("%v", b)
+	}
+
+	// A denial.
+	c := e.authorize(t, tok, "mail", "send_email", `{"to":"y@other.com"}`)
+	out = mustCtl(t, "deny", c["approval"].(string), "-note", "no")
+	if !strings.Contains(out, "is now denied") {
+		t.Errorf("%s", out)
+	}
+	if _, err := ctl(t, "deny"); err == nil {
+		t.Error("deny with no request")
+	}
+}
+
+func TestTheDecisionLogIsListedVerifiedAndTamperingShows(t *testing.T) {
+	e := start(t)
+	key := e.registered(t)
+	tok := strings.TrimSpace(mustCtl(t, "agent", "token", "-agent", "finance-agent", "-key", key))
+	for i := 0; i < 5; i++ {
+		e.authorize(t, tok, "files", "read_file", `{}`)
+	}
+	list := mustCtl(t, "decisions", "list", "-limit", "3")
+	if strings.Count(list, "\n") != 3 || !strings.Contains(list, "finance-agent  files:read_file  allow (allowed)") {
+		t.Errorf("%s", list)
+	}
+	first := mustCtl(t, "decisions", "list", "-from", "1", "-limit", "2")
+	if !strings.Contains(first, "agent.add") || !strings.Contains(first, "agent=finance-agent") {
+		t.Errorf("%s", first)
+	}
+	if out := mustCtl(t, "decisions", "checkpoint"); !strings.Contains(out, "checkpoint signed at record") {
+		t.Errorf("%s", out)
+	}
+	if out := mustCtl(t, "decisions", "checkpoint"); !strings.Contains(out, "already has a checkpoint") {
+		t.Errorf("%s", out)
+	}
+	if out := mustCtl(t, "decisions", "verify"); !strings.Contains(out, "records and 1 checkpoints verify") {
+		t.Errorf("%s", out)
+	}
+	raw, err := sql.Open("sqlite", e.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`UPDATE decisions SET body = replace(body, 'allow', 'deny') WHERE seq = 8`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctl(t, "decisions", "verify"); err == nil || !strings.Contains(err.Error(), "DOES NOT VERIFY") || !strings.Contains(err.Error(), "record 8") {
+		t.Errorf("a tampered log verified: %v", err)
+	}
+}
+
+func TestRotationRevocationAndTheOtherAdminViews(t *testing.T) {
+	e := start(t)
+	key := e.registered(t)
+	out, _ := ctl(t, "agent", "token", "-agent", "finance-agent", "-key", key)
+	tok := strings.TrimSpace(out)
+	if keys := mustCtl(t, "issuer", "keys"); !strings.Contains(keys, "current") {
+		t.Errorf("%s", keys)
+	}
+	if out := mustCtl(t, "issuer", "rotate"); !strings.Contains(out, "keep working until they expire") {
+		t.Errorf("%s", out)
+	}
+	if keys := mustCtl(t, "issuer", "keys"); !strings.Contains(keys, "retired") {
+		t.Errorf("%s", keys)
+	}
+	if a := e.authorize(t, tok, "files", "read_file", `{}`); a["decision"] != "allow" {
+		t.Errorf("a token from before the rotation: %v", a)
+	}
+	// A call with no token is noted, and shows in unknown.
+	e.authorize(t, "", "files", "read_file", `{}`)
+	if out := mustCtl(t, "agent", "unknown"); !strings.Contains(out, "laptop") || !strings.Contains(out, "read_file") {
+		t.Errorf("%s", out)
+	}
+	if out := mustCtl(t, "agent", "risk", "finance-agent"); !strings.Contains(out, "of 100") {
+		t.Errorf("%s", out)
+	}
+	// A plane naming an agent it never served.
+	if out := mustCtl(t, "audit", "claimed"); !strings.Contains(out, "NAMED AGENT") {
+		t.Errorf("%s", out)
+	}
+	// Revoking a token ends it.
+	var jti string
+	for _, part := range strings.Split(tok, ".")[1:2] {
+		raw := mustB64(t, part)
+		var c struct{ JTI string }
+		json.Unmarshal(raw, &c)
+		jti = c.JTI
+	}
+	if out := mustCtl(t, "token", "revoke", jti); !strings.Contains(out, "revoked") {
+		t.Errorf("%s", out)
+	}
+	if a := e.authorize(t, tok, "files", "read_file", `{}`); a["step"] != "bad-token" {
+		t.Errorf("%v", a)
+	}
+
+	// A policy replayed against the log.
+	mustCtl(t, "authz", "push", e.file(t, "v2.toml", strings.Replace(basePolicy, `"files:read_*", `, "", 1)), "-note", "no files")
+	out = mustCtl(t, "authz", "dryrun", e.file(t, "v2.toml", strings.Replace(basePolicy, `"files:read_*", `, "", 1)))
+	if !strings.Contains(out, "would change") || !strings.Contains(out, "allow → deny") {
+		t.Errorf("%s", out)
+	}
+}
+
+func mustB64(t *testing.T, s string) []byte {
+	t.Helper()
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestMistakesAtTheCommandLineAreSaidPlainly(t *testing.T) {
+	e := start(t)
+	for name, args := range map[string][]string{
+		"no subcommand":         {"agent"},
+		"an unknown one":        {"agent", "frobnicate"},
+		"add with no name":      {"agent", "add", "-owner", "alice"},
+		"a bad attribute":       {"agent", "add", "x", "-owner", "alice", "-attr", "noequals"},
+		"a key file that isn't": {"agent", "add", "x", "-owner", "alice", "-key", e.file(t, "junk.pub", "not a key")},
+		"update with a key":     {"agent", "update", "x", "-owner", "alice", "-key", e.file(t, "k.pub", "AAAA")},
+		"token with no key":     {"agent", "token", "-agent", "x"},
+		"revoke with no id":     {"token", "revoke"},
+		"an issuer mistake":     {"issuer"},
+		"explain with no call":  {"authz", "explain", "-agent", "x"},
+		"explain with bad args": {"authz", "explain", "-agent", "x", "-server", "s", "-tool", "t", "-args", "{nope"},
+		"push with no file":     {"authz", "push"},
+		"activate with nothing": {"authz", "activate"},
+		"decisions alone":       {"decisions"},
+		"approvals bad status":  {"approvals", "-status", "maybe"},
+	} {
+		if out, err := ctl(t, args...); err == nil {
+			t.Errorf("%s: accepted\n%s", name, out)
+		}
+	}
+}
+
+// What the control plane sends is not trusted with a terminal: a hostile or
+// compromised one that sends escape sequences must not be able to write them.
+func TestWhatAControlPlaneSendsIsCleanedForTheTerminal(t *testing.T) {
+	evil := "\x1b[2J\x1b]0;pwned\x07\u202e\u2066\u200b\u2028"
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/agents", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode([]map[string]any{{"name": "a" + evil, "owner": "o" + evil, "roles": []string{"r" + evil}, "attrs": map[string]string{"k" + evil: "v" + evil}, "status": "active"}})
+	})
+	mux.HandleFunc("/v1/approvals", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode([]map[string]any{{
+			"id": "i" + evil, "agent": "a" + evil, "plane": "p" + evil, "server": "s" + evil, "tool": "t" + evil,
+			"args": map[string]string{"x" + evil: evil}, "args_sha256": "h" + evil, "reason": "r" + evil,
+			"status": "pending", "need": 1, "votes": []map[string]string{{"approver": "c" + evil, "vote": "approve", "note": "n" + evil}},
+		}})
+	})
+	mux.HandleFunc("/v1/audit/claimed-agents", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode([]map[string]any{{"plane": "p" + evil, "agent": "a" + evil, "lines": 1}})
+	})
+	mux.HandleFunc("/v1/agents/unknown", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode([]map[string]any{{"plane": "p" + evil, "server": "s" + evil, "tool": "t" + evil, "calls": 1}})
+	})
+	mux.HandleFunc("/v1/agents/x/risk", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"score": 5, "why": []string{"denied +5: " + evil}})
+	})
+	mux.HandleFunc("/v1/authz/explain", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"decision": "deny", "step": "scope", "reason": "no role allows " + evil, "failed_rules": []string{"r" + evil}})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	t.Setenv("VEILCTL_URL", ts.URL)
+	t.Setenv("VEILCTL_TOKEN", admin)
+	for _, args := range [][]string{
+		{"agent", "list"}, {"approvals"}, {"audit", "claimed"}, {"agent", "unknown"}, {"agent", "risk", "x"},
+		{"authz", "explain", "-agent", "x", "-server", "s", "-tool", "t"},
+	} {
+		out := mustCtl(t, args...)
+		if strings.ContainsAny(out, "\x1b\x07\u202e\u2066\u200b\u2028") {
+			t.Errorf("veilctl %s printed a control character: %q", strings.Join(args, " "), out)
+		}
+		if !strings.Contains(out, "?") {
+			t.Errorf("veilctl %s: nothing was marked as cleaned: %q", strings.Join(args, " "), out)
+		}
+	}
+}
