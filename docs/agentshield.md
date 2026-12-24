@@ -1,0 +1,331 @@
+# AgentShield — identity and authorization for agents
+
+VEIL already sees every tool call an agent makes through an MCP server, and
+its rules can refuse a call by tool name and arguments. What it cannot say is
+**which agent** made the call, and so it cannot give two agents different
+rights. AgentShield adds that. It gives each agent an identity, short-lived
+scoped tokens, roles and attribute rules, and three possible answers per call
+(allow, deny, or ask a person). It also adds a risk score and an audit trail
+that cannot be edited quietly.
+
+The control plane decides; data planes enforce. The policy runs in one place
+(Go, in `controlplane/`), so there is one implementation of it, not two that
+must agree.
+
+## Example
+
+`finance-agent` (role `finance-reader`, attributes `team=finance`,
+`env=prod`) works through three MCP servers:
+
+| Call | Decision | Why |
+|---|---|---|
+| `files.read_file {path: "reports/q3.pdf"}` | allow | `finance-reader` may `files:read_*` |
+| `db.query {sql: "SELECT …"}` | allow | `finance-reader` may `db:query` |
+| `mail.send_email {to: "x@other.com"}` | ask | rule `external-mail`: the recipient is outside the company domain |
+| `db.delete_rows {table: "customers"}` | deny | not in the role, and rule `no-deletes-in-prod` |
+
+## Parts of the system
+
+```
+   agent host                                 control plane (veilcp)
+ ┌───────────────────────────┐            ┌────────────────────────────────────┐
+ │ agent ──stdio──▶ veil mcp │  token     │ agents      registry, public keys  │
+ │          wrap --agent X   │◀──────────▶│ tokens      issue, verify, revoke  │
+ │            │      ▲       │            │ authz       roles, rules (CEL)     │
+ │            ▼      │       │ authorize  │ risk        score per agent        │
+ │     MCP server  answer    │───────────▶│ approvals   ask a person, wait     │
+ └───────────────────────────┘            │ decisions   hash chain, checkpoints│
+                                          └──────────────▲─────────────────────┘
+                          veilctl (admin, approvers) ────┘
+                          veil-assistant (policy drafts from plain English)
+```
+
+### Agent identity (`controlplane/agents`)
+
+An agent is a name, an owner, roles, attributes (`team`, `env`, `tier` or
+any key), a status (`active` or `disabled`), and one or more Ed25519 public
+keys. Its private key stays on the agent's host, where the agent's `veil mcp
+wrap` reads it.
+
+```
+veilctl agent add finance-agent --owner alice --role finance-reader \
+    --attr team=finance --attr env=prod --key finance-agent.pub
+veilctl agent keygen -out finance-agent.key          # prints the public key
+veilctl agent disable finance-agent                  # every token stops at once
+```
+
+**Discovery:** a call that arrives with no token is decided under the
+policy's `anonymous` setting:
+
+- `deny`: refuse the call;
+- `allow-and-log`: let it through, for a gradual rollout.
+
+Either way, the call is listed by `veilctl agent unknown` (data plane,
+server and tool), so an admin can see what is running before it is
+registered.
+
+### Tokens (`controlplane/token`)
+
+The agent proves who it is with its key. In return the control plane issues a
+short-lived token:
+
+1. The agent (its wrap) sends `POST /v1/agent/token` with
+   `{agent, key_id, time, nonce, scopes?, ttl?}`, signed with its private
+   key over the domain `"veil agent login v1\0"`.
+2. The control plane checks:
+   - the key belongs to an active agent;
+   - the time is within 60 seconds of its own;
+   - the nonce was not used before (kept for twice the window);
+   - the requested scopes are inside what the agent's roles grant.
+3. It answers with a token: `v1.<claims>.<signature>`. The claims are
+   base64url JSON, signed with the control plane's Ed25519 issuer key over
+   `"veil agent token v1\0"`. They are `{iss, sub, roles, scopes, aud, iat,
+   exp, jti, kid}`.
+
+The lifetime is at most 15 minutes, and 5 by default. The wrap renews at
+two-thirds of it.
+
+- **Scopes** narrow a token below its roles: a task can ask for only
+  `github:read_*`. The effective permission on a call is the intersection of
+  the token's scopes and the roles' permissions as they are *now*, so
+  removing a role takes effect at once, not at expiry.
+- **Revocation:**
+  - disabling an agent or removing a key ends every token for it;
+  - `veilctl token revoke <jti>` ends one token.
+
+  Both are checked on every call.
+- The issuer's public keys are at `GET /v1/agent/keys`, so an MCP server
+  that wants to can check a token itself. The issuer key can rotate. Old keys
+  are kept until the tokens they signed have expired.
+
+### Authorization policy (`controlplane/authz`)
+
+A versioned TOML document, stored, listed and activated the same way as
+data-plane policies, but separate from them:
+
+```toml
+anonymous = "deny"          # or "allow-and-log"
+approval_ttl = "10m"        # how long a person has to decide
+approvers = 1               # distinct approvers needed
+
+[[role]]
+name = "finance-reader"
+allow = ["files:read_*", "files:list_*", "db:query"]
+ask   = ["mail:send_email"]
+
+[[rule]]
+name   = "no-deletes-in-prod"
+when   = 'call.tool.startsWith("delete") && agent.attrs.env == "prod"'
+effect = "deny"
+
+[[rule]]
+name   = "external-mail"
+when   = 'call.tool == "send_email" && !call.args.to.endsWith("@example.com")'
+effect = "ask"
+
+[risk]
+ask_above  = 50
+deny_above = 85
+```
+
+- **Permissions** are `server:tool` with `*` glob segments. `server` is the
+  name the data plane gives the MCP server.
+- **Rules** are CEL with these inputs:
+  - `agent`: name, roles, attributes and owner;
+  - `call`: data plane, server, tool and arguments as parsed JSON;
+  - `token`: scopes, age and seconds left;
+  - `risk`: the score and its factors;
+  - `now`: hour, weekday and RFC 3339 time.
+
+  A rule's effect is `deny`, `ask` or `allow`, and its `when` must be a
+  bool. A rule that fails to evaluate counts as matched when its effect is
+  `deny` or `ask`, so an error can only make a decision stricter.
+
+**How a call is decided:**
+
+1. No token, or a token that does not check: `anonymous` decides, or `deny`
+   if the token was presented but is bad.
+2. Any matching `deny` rule: **deny**.
+3. Not in (the roles' `allow` ∪ `ask`) ∩ the token's scopes: **deny** (the
+   default).
+4. Risk at or above `deny_above`: **deny**.
+5. A matching `ask` rule, a permission in a role's `ask`, or risk at or above
+   `ask_above`: **ask**.
+6. Otherwise: **allow**. A matching `allow` rule cannot override 2 to 4. It
+   can only skip 5 for the call it matches, which is how an admin says "this
+   one is fine without asking".
+
+Every decision says which step and which rule or permission decided it, so
+the agent's error message and the audit both explain it.
+
+### Risk (`controlplane/risk`)
+
+The score runs from 0 to 100 and is the sum of capped, explained factors.
+Each is computed from the decision log and from audit lines the data planes
+send:
+
+| Factor | Up to |
+|---|---|
+| Denied calls by this agent in the last hour | 30 |
+| Injection or secret findings in this agent's MCP traffic in the last hour | 30 |
+| First time this agent calls this tool | 10 |
+| Calls in the last minute far above the agent's usual rate | 20 |
+| The agent's `tier` attribute (`untrusted` 20, `standard` 0) | 20 |
+
+The weights are policy settings. `veilctl agent risk finance-agent` shows
+the score and why.
+
+### Approvals (`controlplane/approvals`)
+
+An `ask` decision creates an approval request bound to exactly that call: the
+agent, the data plane, the server, the tool and the SHA-256 of the canonical
+arguments.
+
+- **The data plane holds the call** and waits (long-poll) up to
+  `approval_wait` (60 s by default). If the request is approved in time, the
+  call goes through. If it is denied, or nobody decides, the agent gets a
+  tool error that names the request, and an identical call made after an
+  approval goes straight through.
+- **One approval is one call.** An approval lets through one call, once,
+  within `approval_ttl`. A changed argument is a different call.
+- **Approvers** are named people with their own tokens (`-approvers
+  approvers.txt`, the same way planes have theirs):
+  - `veilctl approvals`;
+  - `veilctl approve <id> [--note]`;
+  - `veilctl deny <id>`.
+
+  An approver cannot approve a call by an agent they own when
+  `approvers > 1`, and the same person counts once.
+
+### Decision log (`controlplane/decisions`)
+
+Every decision, approval and identity change is a record in a hash chain:
+`seq`, `prev`, `time`, `kind`, body, `hash`.
+
+- Every 100 records, or every minute, the control plane signs a
+  **checkpoint** (seq, head hash, time) with its issuer key.
+- `veilctl decisions verify` walks the chain and checks every link and every
+  checkpoint signature.
+- Admin export: `GET /v1/decisions?from=`.
+- Checkpoints can be anchored outside the control plane the same way Rewind
+  anchors its records, so even the control plane's own database cannot be
+  rewritten without it showing.
+
+### Data plane enforcement (`dataplane/src/shield.rs`)
+
+A new `[agentshield]` section in the data plane's config:
+
+```toml
+[agentshield]
+enabled = true
+approval_wait = "60s"
+cache_allow = "0s"      # allow decisions are not cached by default
+```
+
+- **stdio:** `veil mcp wrap --agent finance-agent --agent-key PATH -- cmd…`.
+  The wrap logs in, keeps a fresh token, and sends it with every
+  authorization request.
+- **HTTP:** the agent sends `Veil-Agent-Token: v1…`, and the data plane
+  strips it before forwarding upstream.
+- For every `tools/call`, after VEIL's own rules and pins, the guard calls
+  `POST /v1/plane/authorize` with the token, the server, the tool and the
+  arguments, then acts on the answer:
+  - allow: forward;
+  - deny: the agent gets a tool error saying why;
+  - ask: hold and wait, as above.
+- If the control plane cannot be reached, `fail` decides: `closed` refuses,
+  `open` allows and logs `shield_unchecked`. Monitor mode decides and logs
+  but never blocks.
+- The MCP audit records gain `agent`, `decision`, `decided_by` and
+  `approval`, so the existing audit, dry run and risk scoring all see them.
+
+### Policy assistant (`assistant/`, a separate Go module on WAYNE)
+
+```
+veil-assistant draft "Allow the finance agent to read invoices but never modify them"
+```
+
+A model turns plain English into an authorization policy, with what it
+assumed listed separately. Code then does everything that matters:
+
+1. Parse and compile the draft. A draft that fails to compile goes back to
+   the model with the errors, at most twice.
+2. **Explain** it deterministically: per role, what is allowed, asked and
+   denied, read from the policy itself, not from the model.
+3. **Dry-run** it against the last day of decisions: which past calls would
+   change answer.
+4. Store it as an inactive version. An admin activates it with `veilctl
+   authz activate N`. The model cannot activate anything.
+
+The model only proposes text. The control plane's checks and a person decide.
+Tests use WAYNE's scripted model. A real model key is read only from
+`VEIL_ASSISTANT_ANTHROPIC_KEY`.
+
+## API
+
+| Route | Caller | |
+|---|---|---|
+| `POST /v1/agents`, `GET /v1/agents`, `GET /v1/agents/{name}`, `POST /v1/agents/{name}/disable`, `POST /v1/agents/{name}/keys`, `DELETE /v1/agents/{name}/keys/{kid}` | admin | Registry |
+| `GET /v1/agents/unknown` | admin | Calls seen without a token |
+| `POST /v1/agent/token` | agent (signed request) | Log in, get a token |
+| `GET /v1/agent/keys` | anyone | Issuer public keys |
+| `POST /v1/tokens/{jti}/revoke` | admin | End one token |
+| `POST /v1/authz/policies`, `GET /v1/authz/policies`, `POST /v1/authz/policies/{v}/activate`, `POST /v1/authz/dryrun` | admin | Authorization policy |
+| `POST /v1/plane/authorize` | data plane | Decide one call |
+| `GET /v1/plane/approvals/{id}?wait=` | data plane | Wait for an approval |
+| `GET /v1/approvals`, `POST /v1/approvals/{id}/approve`, `POST /v1/approvals/{id}/deny` | approver | Approvals |
+| `GET /v1/agents/{name}/risk` | admin | Score and factors |
+| `GET /v1/decisions?from=`, `GET /v1/decisions/checkpoints` | admin | The log |
+
+## Security
+
+- **The control plane is the authority.** A data plane sends what the agent
+  sent and the control plane decides. A data plane's own token cannot
+  register agents, issue tokens or approve.
+- **Login:** replay is refused by the time window plus a nonce kept across
+  restarts (in SQLite). Tokens are bound to an audience (the data plane names
+  they may be used on).
+- **CEL** is compiled with the same allowlist of functions the existing
+  rules use, with a cost limit, so a rule cannot run away.
+- **Arguments** reach the control plane whole, so attribute rules can read
+  them. The decision log keeps their SHA-256 and a redacted copy by default
+  (`record_args`), not the raw values.
+- **Approval binding:** the hash of the exact arguments, single use, and
+  expiry. An approval for one call cannot be spent on another.
+- **Time:** token lifetimes, approvals and risk windows use the control
+  plane's clock, never a data plane's or an agent's.
+
+## Tests
+
+- Unit tests for every package, and a decision-table test: a policy and a
+  list of calls, each with its expected decision and reason.
+- An attack suite extending `attack/`:
+  - an agent with no token;
+  - a forged, expired, replayed, wrong-audience or revoked token;
+  - a disabled agent;
+  - a scope widened by editing the token;
+  - an approval re-used for a different argument;
+  - a self-approval;
+  - an agent flooding calls to push its risk up;
+  - an injected tool result that tries to make the agent call a denied tool.
+- An end-to-end script (ports 17920 to 17929): `veilcp`, a data plane, the
+  wrap around a fake MCP server, a scripted WAYNE agent, an approval given
+  through `veilctl`, and the decision log verified.
+- Fuzzers: token decoding, login request decoding, policy parsing, CEL
+  inputs.
+- Benchmarks: authorize p50 and p99 on loopback, with and without a cache.
+
+## Parts
+
+| Part | Status |
+|---|---|
+| Agent registry and keys | planned |
+| Token login, issue, verify, revoke, issuer key rotation | planned |
+| Authorization policy and decisions | planned |
+| Risk score | planned |
+| Approvals | planned |
+| Decision log and checkpoints | planned |
+| Data plane enforcement (wrap and HTTP) | planned |
+| veilctl commands | planned |
+| Policy assistant | planned |
+| Attack suite, end-to-end script, fuzzers, benchmarks | planned |
