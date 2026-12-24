@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{Config, Control, Mode};
 use crate::proxy::{Upstream, upstream_client};
+use crate::shield::{Answer, Approval, Failure, Login};
 
 /// How long the control plane may hold a request for the next policy.
 const WAIT: u64 = 25;
@@ -146,14 +147,16 @@ impl ControlClient {
     }
 
     /// authorize asks the control plane whether an agent may make one tool
-    /// call. token is the agent's, when it has one.
+    /// call. token is the agent's, when it has one. A control plane that cannot
+    /// be reached, or fails on its own, is Unreachable; one that answers with a
+    /// refusal is Refused, and so is an answer that cannot be read.
     pub async fn authorize(
         &self,
         server: &str,
         tool: &str,
         args: &serde_json::Value,
         token: Option<&str>,
-    ) -> Result<crate::shield::Answer, String> {
+    ) -> Result<Answer, Failure> {
         let body = serde_json::json!({
             "server": server, "tool": tool, "args": args, "token": token.unwrap_or(""),
         });
@@ -164,16 +167,19 @@ impl ControlClient {
                 body.to_string().into_bytes(),
                 Duration::from_secs(10),
             )
-            .await?;
+            .await
+            .map_err(Failure::Unreachable)?;
         match status {
             StatusCode::OK => serde_json::from_slice(&body).map_err(|e| {
-                format!("the control plane's answer about a call is not one VEIL can read: {e}")
+                Failure::Refused(format!(
+                    "the control plane's answer about a call is not one VEIL can read: {e}"
+                ))
             }),
             // The control plane read the call and would not take it: too large,
             // or a name that is too long. That is an answer, a refusal, and not
             // the control plane being out of reach: a plane that fails open must
             // not let such a call through.
-            StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => Ok(crate::shield::Answer {
+            StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => Ok(Answer {
                 decision: "deny".into(),
                 step: "bad-request".into(),
                 rule: None,
@@ -181,16 +187,18 @@ impl ControlClient {
                 agent: None,
                 approval: None,
             }),
-            s => Err(refusal(s, &body)),
+            s => Err(failure(s, &body)),
         }
     }
 
     /// approval waits for the people asked to approve a call, up to `wait`
     /// seconds, and reports what they have said.
-    pub async fn approval(&self, id: &str, wait: u64) -> Result<crate::shield::Approval, String> {
+    pub async fn approval(&self, id: &str, wait: u64) -> Result<Approval, Failure> {
         // A request's id is hex; nothing else belongs in the path.
         if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("the control plane named a request in a way VEIL will not follow".into());
+            return Err(Failure::Refused(
+                "the control plane named a request in a way VEIL will not follow".into(),
+            ));
         }
         let (status, body) = self
             .call(
@@ -199,19 +207,20 @@ impl ControlClient {
                 Vec::new(),
                 Duration::from_secs(wait + 15),
             )
-            .await?;
+            .await
+            .map_err(Failure::Unreachable)?;
         match status {
             StatusCode::OK => serde_json::from_slice(&body).map_err(|e| {
-                format!(
+                Failure::Refused(format!(
                     "the control plane's answer about an approval is not one VEIL can read: {e}"
-                )
+                ))
             }),
-            s => Err(refusal(s, &body)),
+            s => Err(failure(s, &body)),
         }
     }
 
     /// login trades a signed login request for a token.
-    pub async fn login(&self, body: Vec<u8>) -> Result<crate::shield::Login, String> {
+    pub async fn login(&self, body: Vec<u8>) -> Result<Login, Failure> {
         let (status, body) = self
             .call(
                 Method::POST,
@@ -219,12 +228,15 @@ impl ControlClient {
                 body,
                 Duration::from_secs(10),
             )
-            .await?;
+            .await
+            .map_err(Failure::Unreachable)?;
         match status {
             StatusCode::OK => serde_json::from_slice(&body).map_err(|e| {
-                format!("the control plane's login answer is not one VEIL can read: {e}")
+                Failure::Refused(format!(
+                    "the control plane's login answer is not one VEIL can read: {e}"
+                ))
             }),
-            s => Err(refusal(s, &body)),
+            s => Err(failure(s, &body)),
         }
     }
 
@@ -243,6 +255,17 @@ impl ControlClient {
         } else {
             Err(refusal(status, &body))
         }
+    }
+}
+
+/// failure sorts a status that is not a success: a server's own failure means
+/// nothing was decided, anything else is the control plane saying no.
+fn failure(status: StatusCode, body: &[u8]) -> Failure {
+    let why = refusal(status, body);
+    if status.is_server_error() {
+        Failure::Unreachable(why)
+    } else {
+        Failure::Refused(why)
     }
 }
 

@@ -404,12 +404,21 @@ cache_allow   = "0s"      # how long an allow may be reused (0 to 1m)
   tree this guard read, and enforce mode forwards that tree re-encoded, never
   the agent's raw bytes (a key given twice reaches neither). Monitor mode forwards
   the raw bytes and never blocks.
-- **If the control plane cannot be asked** (unreachable, a timeout, an error
-  of its own, a login that fails), `fail` decides: `closed` (the default) refuses
-  the call, `open` lets it through and logs `unchecked`. A call the control
-  plane *refused as malformed* (arguments too large, a name too long) is an
-  answer, not an outage: it is denied whatever `fail` says. A request id the
-  control plane names that is not hex is never followed.
+- **If the control plane cannot be asked** — only an outage: no connection, a
+  timeout, or a 5xx before any answer — `fail` decides: `closed` (the default)
+  refuses the call, `open` lets it through and logs `unchecked`. Anything else
+  is an answer, and no setting lets the call through: a 4xx (a bad plane token,
+  not found, a redirect), a 200 that cannot be read, a decision VEIL does not
+  know, an `ask` with no request id or one that is not hex, and a login the
+  control plane refuses are all denied (`control-plane-refused`, `unknown-answer`,
+  `bad-answer`, `login-refused`). A call refused as malformed (400/413) is a
+  `bad-request` denial. Once a call has been asked about and needs a person, a
+  failed or refused approval poll, or a second decision that fails after the
+  approval, holds it; it is never forwarded.
+- **The agent's token never goes upstream.** `Veil-Agent-Token` is removed on
+  every forwarding path (anthropic, openai, auto, mcp), however many times and
+  in whatever case it is sent; a header sent more than once is read as a bad
+  token, not as its first value.
 - **Monitor mode** decides and logs but never blocks and never waits: a call that
   would have been refused is logged `would_shield_deny`, one that would have been
   held `would_shield_hold`. The control plane is still asked, so a call that

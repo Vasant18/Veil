@@ -473,6 +473,9 @@ impl Proxy {
 
         parts.uri = target(route, &path, parts.uri.query())?;
         strip_hop_by_hop(&mut parts.headers);
+        // An agent's AgentShield token is for this plane and the control plane,
+        // never for the provider: every route, whatever its format, drops it.
+        parts.headers.remove(AGENT_TOKEN);
         parts.headers.remove(header::HOST); // the client sets it from the new URI
         parts.headers.remove(header::CONTENT_LENGTH); // the body may have changed
         // Ask for a plain answer: a compressed one could not be read.
@@ -620,11 +623,12 @@ const MAX_AGENT_TOKEN: usize = 4096;
 /// take_agent_token removes the agent's token from the headers, so it is never
 /// forwarded to the MCP server, and returns it. A token that cannot be read is
 /// returned as a string the control plane will refuse: a bad token is not no
-/// token.
+/// token. A header sent more than once is one that cannot be read.
 fn take_agent_token(headers: &mut hyper::HeaderMap) -> Option<String> {
-    let all = headers.remove(AGENT_TOKEN)?;
-    Some(match all.to_str() {
-        Ok(t) if !t.is_empty() && t.len() <= MAX_AGENT_TOKEN => t.to_string(),
+    let several = headers.get_all(AGENT_TOKEN).iter().count() > 1;
+    let first = headers.remove(AGENT_TOKEN)?;
+    Some(match first.to_str() {
+        Ok(t) if !several && !t.is_empty() && t.len() <= MAX_AGENT_TOKEN => t.to_string(),
         _ => "unreadable".to_string(),
     })
 }
@@ -720,6 +724,7 @@ impl Proxy {
             Err(f) => return rpc_fail(&guard, f.status, &id, f.msg),
         };
         strip_hop_by_hop(&mut parts.headers);
+        parts.headers.remove(AGENT_TOKEN);
         parts.headers.remove(header::HOST);
         parts.headers.remove(header::CONTENT_LENGTH);
         parts.headers.remove(header::ACCEPT_ENCODING);

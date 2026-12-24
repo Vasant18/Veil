@@ -75,6 +75,28 @@ pub struct Login {
     pub expires_ms: i64,
 }
 
+/// Failure is a question to the control plane that got no usable answer, and
+/// which of two kinds that is matters: only the first lets `fail = "open"`
+/// forward a call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The control plane could not be reached, timed out or failed on its own
+    /// (a 5xx): nothing was decided.
+    Unreachable(String),
+    /// The control plane answered, and the answer is a refusal (a 4xx, such as
+    /// a plane token it does not know) or is one VEIL cannot read: it has spoken,
+    /// and not to allow the call.
+    Refused(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Unreachable(m) | Failure::Refused(m) => f.write_str(m),
+        }
+    }
+}
+
 /// Authorizer is the control plane, as the guard asks it. It blocks: the guard
 /// is called from a thread that may.
 pub trait Authorizer: Send + Sync {
@@ -84,10 +106,10 @@ pub trait Authorizer: Send + Sync {
         tool: &str,
         args: &Value,
         token: Option<&str>,
-    ) -> Result<Answer, String>;
+    ) -> Result<Answer, Failure>;
     /// approval waits up to `wait` seconds for people to answer a request.
-    fn approval(&self, id: &str, wait: u64) -> Result<Approval, String>;
-    fn login(&self, body: Vec<u8>) -> Result<Login, String>;
+    fn approval(&self, id: &str, wait: u64) -> Result<Approval, Failure>;
+    fn login(&self, body: Vec<u8>) -> Result<Login, Failure>;
 }
 
 /// ControlAuthorizer asks the real control plane, from a thread the runtime
@@ -110,16 +132,16 @@ impl Authorizer for ControlAuthorizer {
         tool: &str,
         args: &Value,
         token: Option<&str>,
-    ) -> Result<Answer, String> {
+    ) -> Result<Answer, Failure> {
         self.handle
             .block_on(self.client.authorize(server, tool, args, token))
     }
 
-    fn approval(&self, id: &str, wait: u64) -> Result<Approval, String> {
+    fn approval(&self, id: &str, wait: u64) -> Result<Approval, Failure> {
         self.handle.block_on(self.client.approval(id, wait))
     }
 
-    fn login(&self, body: Vec<u8>) -> Result<Login, String> {
+    fn login(&self, body: Vec<u8>) -> Result<Login, Failure> {
         self.handle.block_on(self.client.login(body))
     }
 }
@@ -155,7 +177,9 @@ pub enum Verdict {
     Deny(Decided),
     /// Held for a person, who did not approve in time.
     Held(Decided),
-    /// The control plane could not be asked.
+    /// The control plane could not be reached, so nothing was decided. This is
+    /// the only verdict `fail = "open"` forwards: once the control plane has
+    /// answered with anything but an allow, the call is denied or held.
     Unchecked(String),
 }
 
@@ -223,7 +247,19 @@ impl Shield {
             (Some(t), _) => Some(t.to_string()),
             (None, Some(id)) => match id.token(&*self.auth) {
                 Ok(t) => Some(t),
-                Err(e) => return Verdict::Unchecked(format!("login as {}: {e}", id.agent)),
+                Err(Failure::Unreachable(e)) => {
+                    return Verdict::Unchecked(format!("login as {}: {e}", id.agent));
+                }
+                Err(Failure::Refused(e)) => {
+                    return Verdict::Deny(Decided {
+                        step: "login-refused".into(),
+                        reason: format!(
+                            "the control plane would not log {} in, so the call was not made: {e}",
+                            id.agent
+                        ),
+                        ..Decided::default()
+                    });
+                }
             },
             (None, None) => None,
         };
@@ -243,7 +279,16 @@ impl Shield {
         }
         let answer = match self.auth.authorize(server, tool, args, token.as_deref()) {
             Ok(a) => a,
-            Err(e) => return Verdict::Unchecked(e),
+            Err(Failure::Unreachable(e)) => return Verdict::Unchecked(e),
+            Err(Failure::Refused(e)) => {
+                return Verdict::Deny(Decided {
+                    step: "control-plane-refused".into(),
+                    reason: format!(
+                        "the control plane refused to decide this call, so it was not made: {e}"
+                    ),
+                    ..Decided::default()
+                });
+            }
         };
         match answer.decision.as_str() {
             "allow" => {
@@ -259,9 +304,13 @@ impl Shield {
             "deny" => Verdict::Deny(decided(&answer)),
             "ask" if !wait => Verdict::Held(decided(&answer)),
             "ask" => self.hold(answer, token.as_deref(), server, tool, args),
-            other => Verdict::Unchecked(format!(
-                "the control plane gave an answer VEIL does not know: {other:?}"
-            )),
+            other => Verdict::Deny(Decided {
+                step: "unknown-answer".into(),
+                reason: format!(
+                    "the control plane gave an answer VEIL does not know ({other:?}), so the call was not made"
+                ),
+                ..decided(&answer)
+            }),
         }
     }
 
@@ -278,9 +327,11 @@ impl Shield {
         args: &Value,
     ) -> Verdict {
         let Some(id) = asked.approval.clone() else {
-            return Verdict::Unchecked(
-                "the control plane asked for approval without naming a request".into(),
-            );
+            return Verdict::Deny(Decided {
+                step: "bad-answer".into(),
+                reason: "the control plane asked for approval without naming a request, so the call was not made".into(),
+                ..decided(&asked)
+            });
         };
         // Counted while it waits, and let go when this call is decided.
         struct Hold<'a>(&'a AtomicUsize);
@@ -305,15 +356,33 @@ impl Shield {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let secs = left.as_secs().min(WAIT_POLL);
+            // The control plane has said this call needs a person. Whatever goes
+            // wrong from here, the call is held: never forwarded.
             let state = match self.auth.approval(&id, secs) {
                 Ok(s) => s,
-                Err(e) => return Verdict::Unchecked(e),
+                Err(e) => {
+                    return Verdict::Held(Decided {
+                        reason: format!(
+                            "could not read the answer to request {id}, so the call was held: {e}"
+                        ),
+                        approval: Some(id),
+                        ..decided(&asked)
+                    });
+                }
             };
             match state.status.as_str() {
                 "approved" => {
                     let again = match self.auth.authorize(server, tool, args, token) {
                         Ok(a) => a,
-                        Err(e) => return Verdict::Unchecked(e),
+                        Err(e) => {
+                            return Verdict::Held(Decided {
+                                reason: format!(
+                                    "request {id} was approved, but the call could not be decided again, so it was held: {e}"
+                                ),
+                                approval: Some(id),
+                                ..decided(&asked)
+                            });
+                        }
                     };
                     return match again.decision.as_str() {
                         "allow" => Verdict::Allow(Decided {
@@ -516,7 +585,7 @@ impl Identity {
 
     /// token is a token that is good for now, logging in when it must. A login
     /// that fails leaves the one in hand in use until it runs out.
-    pub fn token(&self, auth: &dyn Authorizer) -> Result<String, String> {
+    pub fn token(&self, auth: &dyn Authorizer) -> Result<String, Failure> {
         let mut held = self.held.lock().unwrap();
         if let Some(t) = held.as_ref()
             && Instant::now() < t.renew_at
@@ -536,19 +605,21 @@ impl Identity {
         }
     }
 
-    fn login(&self, auth: &dyn Authorizer) -> Result<Token, String> {
+    fn login(&self, auth: &dyn Authorizer) -> Result<Token, Failure> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         let mut nonce = [0u8; 16];
         SystemRandom::new()
             .fill(&mut nonce)
-            .map_err(|_| "no random numbers to make a login with".to_string())?;
+            .map_err(|_| Failure::Refused("no random numbers to make a login with".to_string()))?;
         let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
         let got = auth.login(self.login_body(now_ms, &nonce))?;
         let left = got.expires_ms - now_ms as i64;
         if left < 2_000 {
-            return Err("the control plane gave a token that is already over".into());
+            return Err(Failure::Refused(
+                "the control plane gave a token that is already over".into(),
+            ));
         }
         let life = Duration::from_millis(left as u64);
         let now = Instant::now();
@@ -622,9 +693,9 @@ pub mod testing {
     /// A control plane that says what it is told, and counts what it is asked.
     #[derive(Default)]
     pub struct Fake {
-        pub answers: Mutex<Vec<Result<Answer, String>>>,
-        pub states: Mutex<Vec<Result<Approval, String>>>,
-        pub logins: Mutex<Vec<Result<Login, String>>>,
+        pub answers: Mutex<Vec<Result<Answer, Failure>>>,
+        pub states: Mutex<Vec<Result<Approval, Failure>>>,
+        pub logins: Mutex<Vec<Result<Login, Failure>>>,
         pub asked: Mutex<Vec<(String, String, Option<String>)>>,
         pub waits: AtomicUsize,
         pub login_bodies: Mutex<Vec<Vec<u8>>>,
@@ -639,7 +710,7 @@ pub mod testing {
             tool: &str,
             _args: &Value,
             token: Option<&str>,
-        ) -> Result<Answer, String> {
+        ) -> Result<Answer, Failure> {
             self.asked.lock().unwrap().push((
                 server.into(),
                 tool.into(),
@@ -647,11 +718,11 @@ pub mod testing {
             ));
             let mut a = self.answers.lock().unwrap();
             if a.is_empty() {
-                return Err("nothing left to say".into());
+                return Err(unreachable("nothing left to say"));
             }
             a.remove(0)
         }
-        fn approval(&self, _id: &str, _wait: u64) -> Result<Approval, String> {
+        fn approval(&self, _id: &str, _wait: u64) -> Result<Approval, Failure> {
             self.waits.fetch_add(1, Ordering::SeqCst);
             let delay = *self.delay.lock().unwrap();
             if !delay.is_zero() {
@@ -659,21 +730,29 @@ pub mod testing {
             }
             let mut s = self.states.lock().unwrap();
             if s.is_empty() {
-                return Err("nothing left to say".into());
+                return Err(unreachable("nothing left to say"));
             }
             s.remove(0)
         }
-        fn login(&self, body: Vec<u8>) -> Result<Login, String> {
+        fn login(&self, body: Vec<u8>) -> Result<Login, Failure> {
             self.login_bodies.lock().unwrap().push(body);
             let mut l = self.logins.lock().unwrap();
             if l.is_empty() {
-                return Err("login refused".into());
+                return Err(refused("login refused"));
             }
             l.remove(0)
         }
     }
 
-    pub fn answer(decision: &str, step: &str) -> Result<Answer, String> {
+    pub fn unreachable(why: &str) -> Failure {
+        Failure::Unreachable(why.to_string())
+    }
+
+    pub fn refused(why: &str) -> Failure {
+        Failure::Refused(why.to_string())
+    }
+
+    pub fn answer(decision: &str, step: &str) -> Result<Answer, Failure> {
         Ok(Answer {
             decision: decision.into(),
             step: step.into(),
@@ -684,13 +763,13 @@ pub mod testing {
         })
     }
 
-    pub fn ask(id: &str) -> Result<Answer, String> {
+    pub fn ask(id: &str) -> Result<Answer, Failure> {
         let mut a = answer("ask", "ask-rule").unwrap();
         a.approval = Some(id.into());
         Ok(a)
     }
 
-    pub fn state(status: &str) -> Result<Approval, String> {
+    pub fn state(status: &str) -> Result<Approval, Failure> {
         Ok(Approval {
             status: status.into(),
             note: None,
@@ -778,7 +857,7 @@ mod tests {
     fn a_control_plane_that_cannot_be_asked_is_unchecked_and_so_is_nonsense() {
         let fake = Arc::new(Fake::default());
         fake.answers.lock().unwrap().extend([
-            Err("cannot reach the control plane".to_string()),
+            Err(unreachable("cannot reach the control plane")),
             answer("maybe", "x"),
         ]);
         let s = shield(&fake);
@@ -786,7 +865,66 @@ mod tests {
             matches!(s.decide(None, "a", "b", &json!({})), Verdict::Unchecked(e) if e.contains("cannot reach"))
         );
         assert!(
-            matches!(s.decide(None, "a", "b", &json!({})), Verdict::Unchecked(e) if e.contains("does not know"))
+            matches!(s.decide(None, "a", "b", &json!({})), Verdict::Deny(d) if d.step == "unknown-answer" && d.reason.contains("does not know"))
+        );
+    }
+
+    #[test]
+    fn once_the_control_plane_has_spoken_nothing_but_an_allow_lets_a_call_through() {
+        let say = |answers: Vec<Result<Answer, Failure>>,
+                   states: Vec<Result<Approval, Failure>>| {
+            let fake = Arc::new(Fake::default());
+            fake.answers.lock().unwrap().extend(answers);
+            fake.states.lock().unwrap().extend(states);
+            shield(&fake).decide(None, "files", "read", &json!({}))
+        };
+        let step = |v: &Verdict| match v {
+            Verdict::Deny(d) => format!("deny:{}", d.step),
+            Verdict::Held(_) => "held".to_string(),
+            Verdict::Allow(_) => "allow".to_string(),
+            Verdict::Unchecked(_) => "unchecked".to_string(),
+        };
+        // Refusals and nonsense are denials, whatever `fail` is set to.
+        assert_eq!(
+            step(&say(vec![Err(refused("401 bad plane token"))], vec![])),
+            "deny:control-plane-refused"
+        );
+        assert_eq!(
+            step(&say(vec![answer("teleport", "x")], vec![])),
+            "deny:unknown-answer"
+        );
+        assert_eq!(
+            step(&say(vec![answer("ask", "ask-rule")], vec![])),
+            "deny:bad-answer"
+        );
+        // Only an outage is unchecked.
+        assert_eq!(
+            step(&say(vec![Err(unreachable("timeout"))], vec![])),
+            "unchecked"
+        );
+        // Once asked, a failed or refused poll holds the call.
+        assert_eq!(
+            step(&say(vec![ask("req1")], vec![Err(unreachable("dropped"))])),
+            "held"
+        );
+        assert_eq!(
+            step(&say(vec![ask("req1")], vec![Err(refused("bad id"))])),
+            "held"
+        );
+        // Approved, but the second decision cannot be had: held, not forwarded.
+        assert_eq!(
+            step(&say(
+                vec![ask("req1"), Err(unreachable("dropped"))],
+                vec![state("approved")]
+            )),
+            "held"
+        );
+        assert_eq!(
+            step(&say(
+                vec![ask("req1"), Err(refused("5xx"))],
+                vec![state("approved")]
+            )),
+            "held"
         );
     }
 
@@ -947,16 +1085,16 @@ mod tests {
         let fake = Arc::new(Fake::default());
         fake.answers.lock().unwrap().push(answer("ask", "ask-rule"));
         assert!(
-            matches!(shield(&fake).decide(None, "a", "b", &json!({})), Verdict::Unchecked(e) if e.contains("without naming"))
+            matches!(shield(&fake).decide(None, "a", "b", &json!({})), Verdict::Deny(d) if d.step == "bad-answer")
         );
         let fake = Arc::new(Fake::default());
         fake.answers.lock().unwrap().push(ask("req1"));
         fake.states
             .lock()
             .unwrap()
-            .push(Err("control plane down".into()));
+            .push(Err(unreachable("control plane down")));
         assert!(
-            matches!(shield(&fake).decide(None, "a", "b", &json!({})), Verdict::Unchecked(e) if e.contains("down"))
+            matches!(shield(&fake).decide(None, "a", "b", &json!({})), Verdict::Held(d) if d.reason.contains("down"))
         );
     }
 
@@ -1071,7 +1209,7 @@ mod tests {
         assert_eq!(id.key_id(), want);
     }
 
-    fn login_ok(token: &str, life_ms: i64) -> Result<Login, String> {
+    fn login_ok(token: &str, life_ms: i64) -> Result<Login, Failure> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1124,6 +1262,7 @@ mod tests {
             identity()
                 .token(&*fake)
                 .unwrap_err()
+                .to_string()
                 .contains("already over")
         );
     }
@@ -1149,18 +1288,30 @@ mod tests {
     }
 
     #[test]
-    fn a_wrap_that_cannot_log_in_is_unchecked_not_anonymous() {
+    fn a_wrap_whose_login_is_refused_is_denied_and_one_that_cannot_reach_is_unchecked() {
         let fake = Arc::new(Fake::default());
         let s = shield(&fake).with_identity(identity());
         let v = s.decide(None, "files", "read", &json!({}));
         assert!(
-            matches!(&v, Verdict::Unchecked(e) if e.contains("login as finance-agent")),
+            matches!(&v, Verdict::Deny(d) if d.step == "login-refused" && d.reason.contains("log finance-agent in")),
             "{v:?}"
         );
         assert!(
             fake.asked.lock().unwrap().is_empty(),
             "no call may be asked without the agent's token, as if it had none"
         );
+        let fake = Arc::new(Fake::default());
+        fake.logins
+            .lock()
+            .unwrap()
+            .push(Err(unreachable("connection refused")));
+        let s = shield(&fake).with_identity(identity());
+        let v = s.decide(None, "files", "read", &json!({}));
+        assert!(
+            matches!(&v, Verdict::Unchecked(e) if e.contains("connection refused")),
+            "{v:?}"
+        );
+        assert!(fake.asked.lock().unwrap().is_empty());
     }
 
     #[test]

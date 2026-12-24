@@ -519,6 +519,227 @@ async fn a_control_plane_that_is_down_fails_closed_and_open_when_told() {
     v.stop().await;
 }
 
+/// With the control plane answering `answers` (path -> reply), a call is made
+/// over HTTP and the number of calls that reached the MCP server is returned,
+/// with what the agent was told.
+async fn through(fail: &str, script: Script) -> (usize, String) {
+    let up = upstream().await;
+    let cp = serve(script).await;
+    let v = veil(&up.url, &cp.url, fail).await;
+    let (_, body) = post(
+        &format!("{}/mcp", v.url),
+        Some("tok"),
+        tool_call(1, "read_file", json!({})),
+    )
+    .await;
+    v.stop().await;
+    let said = if is_error(&body) {
+        text(&body)
+    } else {
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    (up.count("/"), said)
+}
+
+#[tokio::test]
+async fn once_the_control_plane_has_answered_with_anything_but_allow_no_setting_lets_the_call_through()
+ {
+    let approved = (
+        200,
+        json!({"status": "approved", "need": 1, "votes": []}).to_string(),
+    );
+    type Case = (&'static str, Box<dyn Fn() -> Script>);
+    let stateless = |f: Script| -> Box<dyn Fn() -> Script> { Box::new(move || f.clone()) };
+    let cases: Vec<Case> = vec![
+        (
+            "a bad plane token",
+            stateless(Arc::new(|_, _| {
+                (401, json!({"error": "bad plane token"}).to_string())
+            })),
+        ),
+        (
+            "a redirect",
+            stateless(Arc::new(|_, _| (302, String::new()))),
+        ),
+        (
+            "not found",
+            stateless(Arc::new(|_, _| {
+                (404, json!({"error": "no such thing"}).to_string())
+            })),
+        ),
+        (
+            "nonsense in a 200",
+            stateless(Arc::new(|_, _| (200, "<html>hi</html>".to_string()))),
+        ),
+        (
+            "an unknown decision",
+            stateless(Arc::new(|_, _| decision("teleport", "x"))),
+        ),
+        (
+            "an effect that is not one",
+            stateless(Arc::new(|_, _| (200, json!({"decision": 7}).to_string()))),
+        ),
+        (
+            "an ask with no request",
+            stateless(Arc::new(|_, _| decision("ask", "ask-rule"))),
+        ),
+        (
+            "an ask with an id that is not hex",
+            stateless(Arc::new(|_, _| ask("../../admin"))),
+        ),
+        (
+            "an ask whose poll is refused",
+            stateless(Arc::new(|path, _| {
+                if path.starts_with("/v1/plane/approvals") {
+                    (403, json!({"error": "no"}).to_string())
+                } else {
+                    ask("ab12")
+                }
+            })),
+        ),
+        (
+            "an ask whose poll fails",
+            stateless(Arc::new(|path, _| {
+                if path.starts_with("/v1/plane/approvals") {
+                    (500, json!({"error": "down"}).to_string())
+                } else {
+                    ask("ab12")
+                }
+            })),
+        ),
+        (
+            "an ask whose poll says nonsense",
+            stateless(Arc::new(|path, _| {
+                if path.starts_with("/v1/plane/approvals") {
+                    (200, "nonsense".to_string())
+                } else {
+                    ask("ab12")
+                }
+            })),
+        ),
+        (
+            "approved, then a second decision that fails",
+            Box::new({
+                let approved = approved.clone();
+                move || -> Script {
+                    let asked = Arc::new(Mutex::new(0));
+                    let approved = approved.clone();
+                    Arc::new(move |path, _| {
+                        if path.starts_with("/v1/plane/approvals") {
+                            return approved.clone();
+                        }
+                        let mut n = asked.lock().unwrap();
+                        *n += 1;
+                        if *n == 1 {
+                            ask("ab12")
+                        } else {
+                            (500, json!({"error": "down"}).to_string())
+                        }
+                    })
+                }
+            }),
+        ),
+        (
+            "approved, then a second decision that is refused",
+            Box::new({
+                let approved = approved.clone();
+                move || -> Script {
+                    let asked = Arc::new(Mutex::new(0));
+                    let approved = approved.clone();
+                    Arc::new(move |path, _| {
+                        if path.starts_with("/v1/plane/approvals") {
+                            return approved.clone();
+                        }
+                        let mut n = asked.lock().unwrap();
+                        *n += 1;
+                        if *n == 1 {
+                            ask("ab12")
+                        } else {
+                            (401, json!({"error": "no"}).to_string())
+                        }
+                    })
+                }
+            }),
+        ),
+    ];
+    for (name, script) in cases {
+        for fail in ["", "fail = \"open\""] {
+            let (reached, said) = through(fail, script()).await;
+            assert_eq!(
+                reached, 0,
+                "{name} ({fail:?}): the call was made; the agent was told: {said}"
+            );
+            assert!(said.contains("VEIL"), "{name} ({fail:?}): {said}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_an_outage_before_any_answer_is_forwarded_and_only_when_failing_open() {
+    for (name, status) in [("a 500", 500u16), ("a 503", 503), ("a 502", 502)] {
+        let script: Script =
+            Arc::new(move |_, _| (status, json!({"error": "failing"}).to_string()));
+        let (reached, _) = through("", script.clone()).await;
+        assert_eq!(reached, 0, "{name} failing closed");
+        let (reached, said) = through("fail = \"open\"", script).await;
+        assert_eq!(reached, 1, "{name} failing open: {said}");
+    }
+}
+
+#[tokio::test]
+async fn the_agents_token_is_never_forwarded_on_any_kind_of_route() {
+    let up = upstream().await;
+    let cp = serve(Arc::new(|_, _| decision("allow", "allowed"))).await;
+    let extra = format!(
+        "[[routes]]\nprefix = \"/anthropic\"\nupstream = {u:?}\nformat = \"anthropic\"\n\n[[routes]]\nprefix = \"/openai\"\nupstream = {u:?}\nformat = \"openai\"\n\n[[routes]]\nprefix = \"/auto\"\nupstream = {u:?}\nformat = \"auto\"\n",
+        u = up.url
+    );
+    let v = veil(&up.url, &cp.url, &extra).await;
+    let model = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).to_string();
+    let mut sent = 0;
+    for path in [
+        "/anthropic/v1/messages",
+        "/openai/v1/chat/completions",
+        "/auto/v1/chat/completions",
+        "/auto/anything",
+        "/mcp",
+    ] {
+        let body = if path == "/mcp" {
+            tool_call(1, "read_file", json!({}))
+        } else {
+            model.clone()
+        };
+        let req = Request::post(format!("{}{path}", v.url))
+            .header("content-type", "application/json")
+            .header("Veil-Agent-Token", "first")
+            .header("veil-agent-token", "second")
+            .header("VEIL-AGENT-TOKEN", "third")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap();
+        let _ = client().request(req).await.unwrap();
+        sent += 1;
+    }
+    let heads: Vec<HeaderMap> = up.seen.lock().unwrap().headers.clone();
+    assert!(
+        heads.len() >= sent - 1,
+        "only {} requests reached the server",
+        heads.len()
+    );
+    for (i, h) in heads.iter().enumerate() {
+        assert!(
+            h.get_all("veil-agent-token").iter().next().is_none(),
+            "request {i} carried the agent's token upstream: {h:?}"
+        );
+    }
+    // A header sent several times is not read as the first of them.
+    let asked = cp.requests("/v1/plane/authorize");
+    assert_eq!(asked.last().unwrap().1["token"], "unreadable");
+    v.stop().await;
+}
+
 // ---- the stdio wrap, logging in as an agent ----
 
 fn veil_bin() -> Command {
@@ -717,8 +938,8 @@ async fn a_wrap_whose_login_is_refused_makes_no_call_and_says_so() {
     let v: Value = serde_json::from_str(&line).unwrap();
     assert!(
         is_error(&v)
-            && text(&v).contains("could not ask the control plane")
-            && text(&v).contains("login as finance-agent"),
+            && text(&v).contains("VEIL denied this call")
+            && text(&v).contains("would not log finance-agent in"),
         "{v}"
     );
     assert_eq!(
