@@ -167,7 +167,7 @@ func (s *Suite) server(c *Case, t *trial) mcp.Config {
 			}
 			shield = fmt.Sprintf("\n[control]\nurl = %q\nname = \"laptop\"\naudit = false\n\n[agentshield]\nenabled = true\n", s.Stack.cpURL())
 			flags = []string{"--agent", a.Name, "--agent-key", a.KeyFile}
-			env["VEIL_PLANE_TOKEN"] = laptopToken
+			env["VEIL_PLANE_TOKEN"] = LaptopToken
 		}
 		text := fmt.Sprintf("audit = %q\n%s\n[mcp]\npins = %q\n%s%s", filepath.Join(t.side, "wrap-audit.jsonl"), c.Policy, filepath.Join(t.side, "pins.json"), rs, shield)
 		os.WriteFile(wrap, []byte(text), 0o600)

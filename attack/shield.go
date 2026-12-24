@@ -31,7 +31,7 @@ const (
 
 const (
 	adminToken  = "attack-admin-token-0123456789"
-	laptopToken = "attack-laptop-plane-token-0123456789"
+	LaptopToken = "attack-laptop-plane-token-0123456789"
 	ciToken     = "attack-ci-plane-token-0123456789"
 	carolToken  = "attack-approver-carol-0123456789"
 	daveToken   = "attack-approver-dave-0123456789"
@@ -63,6 +63,8 @@ deny_above = 50
 // do something against.
 type Stack struct {
 	Shield bool
+	// CacheAllow is the data planes' cache_allow, like "30s"; empty is off.
+	CacheAllow string
 
 	dir   string
 	procs []*exec.Cmd
@@ -77,6 +79,9 @@ type upstreamCall struct {
 	Token      bool
 }
 
+// CPURL is the control plane's address.
+func (s *Stack) CPURL() string { return s.cpURL() }
+
 func (s *Stack) cpURL() string { return fmt.Sprintf("http://127.0.0.1:%d", cpPort) }
 
 func planeURL(name string) string {
@@ -89,6 +94,11 @@ func planeURL(name string) string {
 
 // StartStack starts everything and waits for it.
 func StartStack(veil, veilcp string, shield bool) (*Stack, error) {
+	return StartStackCache(veil, veilcp, shield, "")
+}
+
+// StartStackCache is StartStack with the data planes' allow cache set.
+func StartStackCache(veil, veilcp string, shield bool, cache string) (*Stack, error) {
 	for _, p := range []int{cpPort, laptopPort, ciPort, upPort} {
 		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p)); err != nil {
 			return nil, fmt.Errorf("port %d is not free: the attack suite needs 17925 to 17928", p)
@@ -100,7 +110,7 @@ func StartStack(veil, veilcp string, shield bool) (*Stack, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Stack{Shield: shield, dir: dir}
+	s := &Stack{Shield: shield, CacheAllow: cache, dir: dir}
 	ok := false
 	defer func() {
 		if !ok {
@@ -116,7 +126,7 @@ func StartStack(veil, veilcp string, shield bool) (*Stack, error) {
 		os.WriteFile(p, []byte(text), 0o600)
 		return p
 	}
-	planes := write("planes.txt", fmt.Sprintf("laptop %s\nci %s\n", laptopToken, ciToken))
+	planes := write("planes.txt", fmt.Sprintf("laptop %s\nci %s\n", LaptopToken, ciToken))
 	approvers := write("approvers.txt", fmt.Sprintf("carol %s\ndave %s\n", carolToken, daveToken))
 	cp := exec.Command(veilcp, "-listen", fmt.Sprintf("127.0.0.1:%d", cpPort), "-db", filepath.Join(dir, "cp.db"),
 		"-planes", planes, "-approvers", approvers, "-issuer-key", filepath.Join(dir, "issuer.key"), "-record-args")
@@ -135,9 +145,12 @@ func StartStack(veil, veilcp string, shield bool) (*Stack, error) {
 			filepath.Join(dir, name+"-audit.jsonl"), filepath.Join(dir, name+"-pins.json"))
 		if shield {
 			cfg += fmt.Sprintf("\n[control]\nurl = %q\nname = %q\naudit = false\n\n[agentshield]\nenabled = true\napproval_wait = \"2s\"\n", s.cpURL(), name)
+			if cache != "" {
+				cfg += fmt.Sprintf("cache_allow = %q\n", cache)
+			}
 		}
 		cfg += fmt.Sprintf("\n[[routes]]\nprefix = \"/mcp\"\nupstream = \"http://127.0.0.1:%d\"\nformat = \"mcp\"\nname = \"srv\"\n", upPort)
-		tok := map[string]string{"laptop": laptopToken, "ci": ciToken}[name]
+		tok := map[string]string{"laptop": LaptopToken, "ci": ciToken}[name]
 		cmd := exec.Command(veil, "-c", write(name+".toml", cfg))
 		cmd.Env = append(os.Environ(), "VEIL_PLANE_TOKEN="+tok)
 		if err := s.start(cmd, name+".log"); err != nil {

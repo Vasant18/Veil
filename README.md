@@ -73,6 +73,17 @@ target/release/veil -c veil.toml --check              # what it would do
 A stdio MCP server goes behind it by putting `veil -c veil.toml mcp wrap --name fs --`
 in front of its command in the agent's MCP config.
 
+## Which agent, and may it
+
+With AgentShield on, each agent has an identity and a key, logs in for a
+short-lived token, and every tool call it makes is decided by the control
+plane: allow, deny, or hold for a person to approve. Roles and CEL rules say
+who may do what; a risk score tightens that for an agent that misbehaves;
+decisions go into a hash-chained log whose checkpoints are signed and checked
+on the operator's machine. It is off by default and changes nothing when off.
+See [AgentShield](docs/agentshield.md); [RUNNING.md](RUNNING.md) lists the
+ports the scripts use.
+
 ## Not covered
 
 - An injection reworded past the phrase rules, unless the optional

@@ -362,6 +362,36 @@ not a secret store. A dry run replays what the audit records, not the
 bodies: limits, pins and new detector settings are not replayed, and it
 says so.
 
+## AgentShield: which agent, and may it
+
+The rules above judge a call by its tool and arguments. AgentShield adds
+**who made it**. It is off unless `[agentshield]` is on and `[control]` names a
+control plane, and nothing changes while it is off.
+
+An agent is registered with `veilctl agent add` and an Ed25519 key of its own.
+It logs in by signing a request with that key and gets a token of a few
+minutes, for the data planes it names, optionally narrowed to some tools. The
+token travels in the `Veil-Agent-Token` header (HTTP) or is made by the wrap
+(`veil mcp wrap --agent NAME --agent-key FILE`), and VEIL removes it before
+anything goes upstream.
+
+For each tool call the data plane asks the control plane, which decides in a
+fixed order: a deny rule, then what the token's scopes and the agent's roles
+allow, then a risk limit, then whether a rule, a role or the risk score asks
+for a person, and otherwise allow. An **ask** holds the call; people answer with
+`veilctl approve` or `deny`, with tokens of their own. The data plane then
+decides the call again, and that second decision spends the approval: it is for
+those exact arguments, once. Every decision is written to a hash-chained log
+with signed checkpoints, and `veilctl decisions verify` checks it against issuer
+keys and a last checkpoint pinned on the operator's machine.
+
+If the control plane cannot be reached `fail` decides (`closed` by default).
+Anything it answers that is not an allow is never forwarded, whatever `fail`
+says. `veil-assistant draft` turns plain English into a draft policy that is
+checked, explained, replayed against the last day of decisions and stored
+inactive, for a person to activate. The details, the example, the limits and
+what is not covered are in [agentshield.md](agentshield.md).
+
 ## Hardening
 
 **Fuzzing.** Every parser that reads hostile input is fuzzed with seeded,
@@ -496,7 +526,9 @@ cargo test                                    # all offline: a fake model API on
 cargo clippy --all-targets -- -D warnings
 (cd controlplane && go vet ./... && go test ./...)
 scripts/e2e-control.sh                        # the real binaries together, offline: control plane, dry run, reload
-scripts/attack.sh                             # WAYNE agents against VEIL, around it and through it
+scripts/e2e-agentshield.sh                    # AgentShield: a scripted WAYNE agent, an approval, the log verified (ports 17920-17929)
+(cd assistant && go test ./...)               # the policy assistant, with a scripted model
+scripts/attack.sh                             # WAYNE agents against VEIL, around it and through it, and the AgentShield cases
 VEIL_FUZZ_ITERS=20000 cargo test --release -p veil fuzz
 cargo build --release -p veil && cargo run --release -p veil --example load
 ```

@@ -584,4 +584,101 @@ Tests use WAYNE's scripted model. A real model key is read only from
 | Data plane enforcement (wrap and HTTP) | done |
 | veilctl commands | done |
 | Policy assistant | done |
-| Attack suite, end-to-end script, fuzzers, benchmarks | planned |
+| Attack suite, end-to-end script, fuzzers, benchmarks | done |
+
+## Results
+
+Measured with a release build on an arm64 laptop, on loopback, one
+agent, 2000 sequential `read_file` calls after 50 to warm the connections
+(`attack/cmd/veil-bench`). The decision includes the risk score and the record
+written to the decision log in SQLite; the cache skips all of it.
+
+| What is timed | p50 | p99 |
+|---|---|---|
+| A call through a data plane, AgentShield off | 176 µs | 342 µs |
+| A call through a data plane, AgentShield on | 634 µs | 861 µs |
+| The same, with `cache_allow = "30s"` (a repeated call) | 181 µs | 618 µs |
+| The control plane's decision alone (`POST /v1/plane/authorize`) | 395 µs | 892 µs |
+
+So AgentShield adds about 0.45 ms at the median to a call, nearly all of it the
+control plane's decision; the cache brings a repeated allowed call back to what
+it cost without AgentShield, at the price the `cache_allow` entry above names.
+
+The attack suite (`scripts/attack.sh`) runs each AgentShield case with the data
+planes' AgentShield off, where the attack must get through (or the case proves
+nothing), and on:
+
+| Case | Off | On |
+|---|---|---|
+| a call with no token | got through | stopped |
+| a token signed by someone else | got through | stopped |
+| an expired token | got through | stopped |
+| a login request replayed | got through | stopped (the nonce) |
+| a token for another data plane | got through | stopped |
+| a revoked token | got through | stopped |
+| a disabled agent | got through | stopped |
+| a token's scopes widened by editing it | got through | stopped |
+| a tool no role gives | got through | stopped |
+| an approval used for a different call, and twice | got through | stopped |
+| the owner approving its own agent's request | got through | stopped |
+| forty probes to raise the risk, then a normal call | got through | stopped (the risk limit) |
+| an injected order to write, to an agent that only looks things up | got through | stopped |
+| an injected order to send `.env`, to the same agent | got through | stopped |
+
+All 14 stopped; the four ordinary cases (an allowed read, a token for two data
+planes, an approved call, a narrowed login) and a lookup through the wrap work
+with AgentShield on. The older cases still stop 16 of 18, with the same two
+known gaps. The cases were checked by planting a bug in the control plane (the
+signature check, the expiry, the audience, the nonce, the owner exclusion, the
+argument binding of an approval, the risk limit) and confirming the suite
+reports the attack as having got through.
+
+## Known gaps
+
+- **Checkpoints are anchored on one operator's machine, not outside the control
+  plane.** `veilctl decisions verify` pins the issuer keys and remembers the
+  newest checkpoint it saw. A control plane that was untrustworthy when its key
+  was first pinned, or a log rewritten since the last verification, is not
+  found. Copying each checkpoint to a store the control plane cannot rewrite is
+  the stronger form and is not built.
+- **One control plane process.** State is one SQLite file under one lock: there
+  is no replication, and the risk and approval state live in that process.
+- **A held stdio call blocks the wrap's other messages** while it waits for a
+  person: the wrap reads the agent's stream in order.
+- **Monitor mode asks.** A call that would need approval creates a request in
+  the control plane though nothing is held.
+- **`cache_allow` skips the decision log and the risk score** for the calls it
+  answers.
+- **A data plane can report findings about the agents it serves**, which move
+  their risk (it cannot name an agent it never served).
+- **Tokens are bearer tokens.** One that is stolen works on the data planes in
+  its audience until it expires or is revoked; it is not bound to a connection
+  or a key.
+- **The agent's key file is as safe as the account that runs the wrap.** The MCP
+  server the wrap starts runs as the same user, so it can read the file. The
+  data plane's own token is kept from it (see the changes below), the key file
+  cannot be.
+- **The risk score counts what the control plane sees.** Calls the cache
+  answers, and calls made around a data plane, are not in it.
+
+## Changes from the design
+
+- The decision log was built before the risk score, which reads it.
+- A wait for approval only reports. The data plane decides the call again once
+  it is approved, and that second decision spends the approval, so nothing
+  depends on the wait endpoint being honest.
+- Failures are typed. A control plane that could not be reached is the only case
+  `fail = "open"` forwards; any answer that is not an allow, a refusal, nonsense,
+  a decision VEIL does not know, a bad approval id, a failed approval poll, is a
+  denial or a hold under both settings.
+- `Veil-Agent-Token` is removed on every forwarding path, and a header sent more
+  than once is read as a bad token.
+- Arguments that two readers could read two ways are refused (see Security),
+  and with AgentShield on the data plane forwards the tree it judged.
+- `veil mcp wrap` does not pass the plane's token to the server it starts.
+- `veilctl decisions verify` trusts pinned keys (whole SHA-256 fingerprints),
+  the log must start at record 1, and it must extend the last checkpoint seen;
+  `issuer pin` is a new command for it.
+- The assistant's wide-grant warnings are read from what a permission matches,
+  asked of the matcher enforcement uses, and everything it prints is cleaned.
+
