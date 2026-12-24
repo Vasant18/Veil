@@ -562,5 +562,5 @@ Tests use WAYNE's scripted model. A real model key is read only from
 | Approvals | done |
 | Data plane enforcement (wrap and HTTP) | done |
 | veilctl commands | done |
-| Policy assistant | planned |
+| Policy assistant | done |
 | Attack suite, end-to-end script, fuzzers, benchmarks | planned |
