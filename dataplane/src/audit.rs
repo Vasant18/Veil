@@ -124,6 +124,13 @@ pub enum McpAction {
     Failed,
     /// VEIL could not do its check, and let it through: fail is open.
     Unchecked,
+    /// A tool call the control plane's authorization refused (AgentShield):
+    /// the server never saw it.
+    ShieldDenied,
+    WouldShieldDeny,
+    /// A tool call held for a person who did not approve it.
+    ShieldHeld,
+    WouldShieldHold,
 }
 
 /// McpRecord is one line of the audit log for an MCP message.
@@ -152,6 +159,17 @@ pub struct McpRecord {
     pub held_back: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The agent the control plane says made the call (AgentShield), the
+    /// answer it gave, the step or rule that gave it, and the approval request
+    /// when a person was asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
     /// A tool call's arguments, when [mcp] record_args is set: redacted
     /// by every detector as the record is written.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,6 +234,10 @@ impl McpRecord {
             pinned: Vec::new(),
             held_back: Vec::new(),
             note: None,
+            agent: None,
+            decision: None,
+            decided_by: None,
+            approval: None,
             args: None,
             audit_dropped: 0,
         }

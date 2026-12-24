@@ -1854,6 +1854,7 @@ dependencies = [
  "ort",
  "pin-project-lite",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

@@ -465,6 +465,7 @@ fn fuzz_mcp_messages_in_both_directions() {
             id: json!(1),
             method: "tools/list".into(),
             tool: None,
+            agent: None,
         };
         let answered = call.or(if rng.chance(50) { Some(list) } else { None });
         if let Out::Send(b) | Out::Reply(b) = g.from_server(&raw, answered.as_ref()) {

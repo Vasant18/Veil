@@ -145,6 +145,89 @@ impl ControlClient {
         }
     }
 
+    /// authorize asks the control plane whether an agent may make one tool
+    /// call. token is the agent's, when it has one.
+    pub async fn authorize(
+        &self,
+        server: &str,
+        tool: &str,
+        args: &serde_json::Value,
+        token: Option<&str>,
+    ) -> Result<crate::shield::Answer, String> {
+        let body = serde_json::json!({
+            "server": server, "tool": tool, "args": args, "token": token.unwrap_or(""),
+        });
+        let (status, body) = self
+            .call(
+                Method::POST,
+                "/v1/plane/authorize",
+                body.to_string().into_bytes(),
+                Duration::from_secs(10),
+            )
+            .await?;
+        match status {
+            StatusCode::OK => serde_json::from_slice(&body).map_err(|e| {
+                format!("the control plane's answer about a call is not one VEIL can read: {e}")
+            }),
+            // The control plane read the call and would not take it: too large,
+            // or a name that is too long. That is an answer, a refusal, and not
+            // the control plane being out of reach: a plane that fails open must
+            // not let such a call through.
+            StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => Ok(crate::shield::Answer {
+                decision: "deny".into(),
+                step: "bad-request".into(),
+                rule: None,
+                reason: refusal(status, &body),
+                agent: None,
+                approval: None,
+            }),
+            s => Err(refusal(s, &body)),
+        }
+    }
+
+    /// approval waits for the people asked to approve a call, up to `wait`
+    /// seconds, and reports what they have said.
+    pub async fn approval(&self, id: &str, wait: u64) -> Result<crate::shield::Approval, String> {
+        // A request's id is hex; nothing else belongs in the path.
+        if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("the control plane named a request in a way VEIL will not follow".into());
+        }
+        let (status, body) = self
+            .call(
+                Method::GET,
+                &format!("/v1/plane/approvals/{id}?wait={wait}"),
+                Vec::new(),
+                Duration::from_secs(wait + 15),
+            )
+            .await?;
+        match status {
+            StatusCode::OK => serde_json::from_slice(&body).map_err(|e| {
+                format!(
+                    "the control plane's answer about an approval is not one VEIL can read: {e}"
+                )
+            }),
+            s => Err(refusal(s, &body)),
+        }
+    }
+
+    /// login trades a signed login request for a token.
+    pub async fn login(&self, body: Vec<u8>) -> Result<crate::shield::Login, String> {
+        let (status, body) = self
+            .call(
+                Method::POST,
+                "/v1/agent/token",
+                body,
+                Duration::from_secs(10),
+            )
+            .await?;
+        match status {
+            StatusCode::OK => serde_json::from_slice(&body).map_err(|e| {
+                format!("the control plane's login answer is not one VEIL can read: {e}")
+            }),
+            s => Err(refusal(s, &body)),
+        }
+    }
+
     pub async fn send_audit(&self, lines: &VecDeque<Vec<u8>>) -> Result<(), String> {
         let mut body = Vec::new();
         for l in lines {

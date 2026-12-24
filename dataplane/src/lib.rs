@@ -19,6 +19,7 @@ pub mod pins;
 pub mod proxy;
 pub mod rewrite;
 pub mod rules;
+pub mod shield;
 
 #[cfg(test)]
 mod fuzz;

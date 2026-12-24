@@ -358,31 +358,72 @@ replaced and long strings cut.
 
 ### Data plane enforcement (`dataplane/src/shield.rs`)
 
-A new `[agentshield]` section in the data plane's config:
+A new `[agentshield]` section in the data plane's own config. It is off by
+default, and when it is off nothing changes. It is one of the data plane's own
+keys: a policy pushed from the control plane cannot set it.
 
 ```toml
+[control]                 # AgentShield asks this control plane
+url  = "https://veilcp.example.com:8790"
+name = "laptop"           # the plane's name; a wrap's token is good only here
+
 [agentshield]
-enabled = true
-approval_wait = "60s"
-cache_allow = "0s"      # allow decisions are not cached by default
+enabled       = true
+approval_wait = "60s"     # how long a call is held for a person (1s to 10m)
+cache_allow   = "0s"      # how long an allow may be reused (0 to 1m)
 ```
 
-- **stdio:** `veil mcp wrap --agent finance-agent --agent-key PATH -- cmd…`.
-  The wrap logs in, keeps a fresh token, and sends it with every
-  authorization request.
-- **HTTP:** the agent sends `Veil-Agent-Token: v1…`, and the data plane
-  strips it before forwarding upstream.
-- For every `tools/call`, after VEIL's own rules and pins, the guard calls
-  `POST /v1/plane/authorize` with the token, the server, the tool and the
-  arguments, then acts on the answer:
-  - allow: forward;
-  - deny: the agent gets a tool error saying why;
-  - ask: hold and wait, as above.
-- If the control plane cannot be reached, `fail` decides: `closed` refuses,
-  `open` allows and logs `shield_unchecked`. Monitor mode decides and logs
-  but never blocks.
-- The MCP audit records gain `agent`, `decision`, `decided_by` and
-  `approval`, so the existing audit, dry run and risk scoring all see them.
+- **stdio:** `veil mcp wrap --agent finance-agent --agent-key finance-agent.key
+  --name files -- cmd…`. The wrap logs in with the agent's key, keeps a fresh
+  token (it renews two thirds of the way through its life, and keeps using the
+  old one if a renewal fails until it runs out), asks the control plane about
+  each call, and puts the agent's name on every record it writes. The token
+  names this plane as its audience when the plane has a name. Without `--agent`,
+  calls are asked about without a token, which the policy's `anonymous` setting
+  decides. While a call is held, the agent's other messages on that wrap wait
+  behind it.
+- **HTTP:** the agent brings its own token in `Veil-Agent-Token`, and the data
+  plane removes the header before forwarding. A header that cannot be read, or
+  is longer than 4 KiB, is sent on as a token that will be refused: a bad token
+  is not no token. The header crosses whatever network sits between the agent
+  and the data plane, so keep that loopback or TLS.
+- For every `tools/call`, after this guard's own rules and pins (so a call they
+  refuse is never asked about), the guard sends `POST /v1/plane/authorize` with
+  the server, the tool, the arguments and the token, and acts on the answer:
+  - **allow:** forward;
+  - **deny:** the agent gets a tool error that says why, and the server never
+    sees the call;
+  - **ask:** hold the call and wait on the approval for up to `approval_wait`.
+    When people approve, the guard decides the call again through
+    `/v1/plane/authorize`, and that second answer is what lets it through or
+    stops it. If nobody answers, a person denies, or the request has run out,
+    the agent gets a tool error naming the request; asking again after an
+    approval goes straight through. At most 64 calls wait at once; the rest are
+    told to try again.
+- **What is judged is what runs.** The arguments sent for the decision are the
+  tree this guard read, and enforce mode forwards that tree re-encoded, never
+  the agent's raw bytes (a key given twice reaches neither). Monitor mode forwards
+  the raw bytes and never blocks.
+- **If the control plane cannot be asked** (unreachable, a timeout, an error
+  of its own, a login that fails), `fail` decides: `closed` (the default) refuses
+  the call, `open` lets it through and logs `unchecked`. A call the control
+  plane *refused as malformed* (arguments too large, a name too long) is an
+  answer, not an outage: it is denied whatever `fail` says. A request id the
+  control plane names that is not hex is never followed.
+- **Monitor mode** decides and logs but never blocks and never waits: a call that
+  would have been refused is logged `would_shield_deny`, one that would have been
+  held `would_shield_hold`. The control plane is still asked, so a call that
+  needs approval creates a request there.
+- **`cache_allow`** remembers a plain allow (a role's or a rule's, not an
+  approval) for an identical call by the same token for that long. It is off by
+  default because a remembered allow is a call the control plane does not see:
+  it is in no decision log and its risk is not counted.
+- The MCP audit records gain `agent`, `decision` (`allow`, `deny` or `ask`),
+  `decided_by` (the step, with the rule: `deny-rule:no-deletes`) and `approval`,
+  and the actions `shield_denied`, `shield_held`, `would_shield_deny` and
+  `would_shield_hold`. Answers to a call are logged under the agent the control
+  plane named for it, so findings in what a tool returned count toward that
+  agent's risk.
 
 ### Policy assistant (`assistant/`, a separate Go module on WAYNE)
 
@@ -482,7 +523,7 @@ Tests use WAYNE's scripted model. A real model key is read only from
 | Decision log and checkpoints | done |
 | Risk score | done |
 | Approvals | done |
-| Data plane enforcement (wrap and HTTP) | planned |
+| Data plane enforcement (wrap and HTTP) | done |
 | veilctl commands | planned |
 | Policy assistant | planned |
 | Attack suite, end-to-end script, fuzzers, benchmarks | planned |

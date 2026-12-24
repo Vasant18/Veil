@@ -30,6 +30,7 @@ use crate::limits::{self, Limiter, Verdict};
 use crate::mcp::{Call, Guard, Out};
 use crate::mcp_http::{self, EventBody, Events};
 use crate::rewrite::{self, MAX_REPLY, Rewritten};
+use crate::shield::Shield;
 
 /// Requests bigger than this are refused, so one call cannot exhaust memory.
 pub const MAX_BODY: usize = 10 << 20;
@@ -67,6 +68,8 @@ pub struct Proxy {
     limiter: Arc<Limiter>,
     /// The classifier as loaded, which each policy's settings retune.
     classifier: Option<Arc<Classifier>>,
+    /// AgentShield, when this plane asks a control plane about tool calls.
+    shield: Option<Arc<Shield>>,
 }
 
 struct Live {
@@ -77,7 +80,12 @@ struct Live {
 }
 
 impl Live {
-    fn new(cfg: Config, audit: &Audit, classifier: Option<Arc<Classifier>>) -> Live {
+    fn new(
+        cfg: Config,
+        audit: &Audit,
+        classifier: Option<Arc<Classifier>>,
+        shield: Option<Arc<Shield>>,
+    ) -> Live {
         let mcp = cfg
             .routes
             .iter()
@@ -92,6 +100,7 @@ impl Live {
                     audit.clone(),
                 )
                 .with_classifier(classifier.clone())
+                .with_shield(shield.clone())
                 .fail_open(cfg.fail == FailMode::Open);
                 (r.prefix.clone(), Arc::new(g))
             })
@@ -134,9 +143,27 @@ impl Proxy {
         audit: Audit,
         classifier: Option<Arc<Classifier>>,
     ) -> Arc<Proxy> {
+        Proxy::with_shield(cfg, audit, classifier, None)
+    }
+
+    /// with_shield is a proxy whose MCP routes ask a control plane about each
+    /// tool call (AgentShield), as the agent whose token comes in the
+    /// Veil-Agent-Token header.
+    pub fn with_shield(
+        cfg: Config,
+        audit: Audit,
+        classifier: Option<Arc<Classifier>>,
+        shield: Option<Arc<Shield>>,
+    ) -> Arc<Proxy> {
         Arc::new(Proxy {
             limiter: Limiter::new(cfg.limits),
-            live: RwLock::new(Arc::new(Live::new(cfg, &audit, classifier.clone()))),
+            live: RwLock::new(Arc::new(Live::new(
+                cfg,
+                &audit,
+                classifier.clone(),
+                shield.clone(),
+            ))),
+            shield,
             classifier,
             client: upstream_client(),
             audit,
@@ -152,7 +179,7 @@ impl Proxy {
             .as_ref()
             .map(|c| c.with_settings(cfg.classifier.clone()));
         self.limiter.set_limits(cfg.limits);
-        let live = Arc::new(Live::new(cfg, &self.audit, classifier));
+        let live = Arc::new(Live::new(cfg, &self.audit, classifier, self.shield.clone()));
         *self.live.write().unwrap() = live;
     }
 
@@ -584,6 +611,24 @@ impl Proxy {
     }
 }
 
+/// The header an agent brings its token in, over HTTP.
+const AGENT_TOKEN: &str = "veil-agent-token";
+
+/// The longest token believed: a real one is a few hundred bytes.
+const MAX_AGENT_TOKEN: usize = 4096;
+
+/// take_agent_token removes the agent's token from the headers, so it is never
+/// forwarded to the MCP server, and returns it. A token that cannot be read is
+/// returned as a string the control plane will refuse: a bad token is not no
+/// token.
+fn take_agent_token(headers: &mut hyper::HeaderMap) -> Option<String> {
+    let all = headers.remove(AGENT_TOKEN)?;
+    Some(match all.to_str() {
+        Ok(t) if !t.is_empty() && t.len() <= MAX_AGENT_TOKEN => t.to_string(),
+        _ => "unreadable".to_string(),
+    })
+}
+
 impl Proxy {
     /// handle_mcp passes one exchange with an MCP server over HTTP, every
     /// message through the route's guard. VEIL answers in JSON-RPC, which an
@@ -597,6 +642,7 @@ impl Proxy {
     ) -> Response<Body> {
         let monitor = guard.monitor();
         let (mut parts, body) = req.into_parts();
+        let agent_token = take_agent_token(&mut parts.headers);
         let raw = match Limited::new(body, MAX_BODY).collect().await {
             Ok(b) => b.to_bytes(),
             Err(e) => {
@@ -621,8 +667,10 @@ impl Proxy {
                     "the request is compressed, and VEIL reads only plain bodies".into(),
                 );
             }
-            let (g, r) = (guard.clone(), raw.clone());
-            let Ok((out, c)) = tokio::task::spawn_blocking(move || g.from_agent(&r)).await else {
+            let (g, r, tok) = (guard.clone(), raw.clone(), agent_token);
+            let Ok((out, c)) =
+                tokio::task::spawn_blocking(move || g.from_agent_as(&r, tok.as_deref())).await
+            else {
                 return rpc_fail(
                     &guard,
                     StatusCode::INTERNAL_SERVER_ERROR,

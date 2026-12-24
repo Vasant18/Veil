@@ -28,6 +28,7 @@ use veil::control::{self, ControlClient};
 use veil::mcp::Guard;
 use veil::pins::Pins;
 use veil::proxy::{self, Proxy};
+use veil::shield::{ControlAuthorizer, Identity, Shield};
 
 #[derive(Parser)]
 #[command(
@@ -81,6 +82,13 @@ enum McpCmd {
         /// The server's name in pins, rules and the log.
         #[arg(long)]
         name: String,
+        /// The agent this runs for (AgentShield): it logs in with --agent-key,
+        /// and the control plane decides each tool call as this agent.
+        #[arg(long, requires = "agent_key")]
+        agent: Option<String>,
+        /// The agent's private key file, as `veilctl agent keygen` writes it.
+        #[arg(long, requires = "agent")]
+        agent_key: Option<PathBuf>,
         /// The server's command, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -182,8 +190,12 @@ async fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(e),
     };
+    let shield = match build_shield(&cfg, &control, None, None) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
     let listen = cfg.listen;
-    let proxy = Proxy::with_classifier(cfg, audit, classifier);
+    let proxy = Proxy::with_shield(cfg, audit, classifier, shield);
     let mut shipper = None;
     let mut follower = None;
     let base = control::Base::shared(text.clone(), args.monitor);
@@ -286,6 +298,36 @@ fn connect(cfg: &Config) -> Result<Connected, String> {
     }
 }
 
+/// build_shield makes AgentShield's side of this data plane, when the config
+/// turns it on. A wrap that runs for one agent logs in as it: its token is good
+/// only on this plane when the plane has a name.
+fn build_shield(
+    cfg: &Config,
+    control: &Connected,
+    agent: Option<&str>,
+    key: Option<&std::path::Path>,
+) -> Result<Option<Arc<Shield>>, String> {
+    if !cfg.shield.enabled {
+        if agent.is_some() {
+            return Err("--agent needs [agentshield] enabled = true in the config".into());
+        }
+        return Ok(None);
+    }
+    let Some((c, client)) = control else {
+        return Err("agentshield needs a [control] section".into());
+    };
+    let auth = Arc::new(ControlAuthorizer::new(
+        client.clone(),
+        tokio::runtime::Handle::current(),
+    ));
+    let mut shield = Shield::new(auth, &cfg.shield);
+    if let (Some(agent), Some(key)) = (agent, key) {
+        let aud = c.name.iter().cloned().collect();
+        shield = shield.with_identity(Identity::from_file(agent, key, aud)?);
+    }
+    Ok(Some(Arc::new(shield)))
+}
+
 /// first_policy waits for the control plane's first policy: until it comes
 /// when the config requires one, a few seconds otherwise, after which the
 /// local config serves until it does. false means a shutdown came first.
@@ -313,7 +355,12 @@ async fn first_policy(c: &veil::config::Control, first: oneshot::Receiver<()>) -
 async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
     let pins = Pins::new(cfg.mcp.pins.clone());
     match cmd {
-        McpCmd::Wrap { name, command } => {
+        McpCmd::Wrap {
+            name,
+            agent,
+            agent_key,
+            command,
+        } => {
             // stdout is the MCP channel: the audit log goes to stderr.
             let dest = if cfg.audit == "-" {
                 "stderr"
@@ -322,6 +369,11 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
             };
             let control = match connect(&cfg) {
                 Ok(c) => c,
+                Err(e) => return fail(e),
+            };
+            let shield = match build_shield(&cfg, &control, agent.as_deref(), agent_key.as_deref())
+            {
+                Ok(s) => s,
                 Err(e) => return fail(e),
             };
             let (ship_tx, ship_rx) = mpsc::channel(10_000);
@@ -334,12 +386,16 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return fail(e),
             };
-            let guard = |cfg: Config, classifier: Option<Arc<Classifier>>, audit: Audit| {
-                Arc::new(
-                    Guard::new(&name, "stdio", cfg.mcp, cfg.detect, cfg.mode, audit)
-                        .with_classifier(classifier)
-                        .fail_open(cfg.fail == veil::config::Fail::Open),
-                )
+            let guard = {
+                let (shield, name) = (shield.clone(), name.clone());
+                move |cfg: Config, classifier: Option<Arc<Classifier>>, audit: Audit| {
+                    Arc::new(
+                        Guard::new(&name, "stdio", cfg.mcp, cfg.detect, cfg.mode, audit)
+                            .with_classifier(classifier)
+                            .with_shield(shield.clone())
+                            .fail_open(cfg.fail == veil::config::Fail::Open),
+                    )
+                }
             };
             let current: veil::mcp_wrap::Current = Arc::new(std::sync::RwLock::new(guard(
                 cfg.clone(),
@@ -353,7 +409,7 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
                     shipper = Some(tokio::spawn(control::ship(client.clone(), ship_rx)));
                 }
                 let (first_tx, first_rx) = oneshot::channel();
-                let (cur, name) = (current.clone(), name.clone());
+                let (cur, name, shield) = (current.clone(), name.clone(), shield.clone());
                 let apply = move |cfg: Config| {
                     let c = classifier
                         .as_ref()
@@ -361,6 +417,7 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
                     let g =
                         Guard::new(&name, "stdio", cfg.mcp, cfg.detect, cfg.mode, audit.clone())
                             .with_classifier(c)
+                            .with_shield(shield.clone())
                             .fail_open(cfg.fail == veil::config::Fail::Open);
                     *cur.write().unwrap() = Arc::new(g);
                 };

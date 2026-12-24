@@ -133,7 +133,7 @@ func (s *Server) settleAsk(ctx context.Context, policy *authz.Policy, a *agents.
 					return Answer{}, "", err
 				}
 				return Answer{Decision: authz.Decision{Effect: authz.Allow, Step: authz.StepApproved,
-					Reason: fmt.Sprintf("approved by %s (request %s)", approvedBy(found), found.ID)}, Agent: a.Name}, found.ID, nil
+					Reason: fmt.Sprintf("approved by %s (request %s)", approvedBy(found), found.ID)}, Agent: a.Name, Approval: found.ID}, found.ID, nil
 			}
 		case store.ApprovalDenied:
 			return Answer{Decision: authz.Decision{Effect: authz.Deny, Step: authz.StepDenied,

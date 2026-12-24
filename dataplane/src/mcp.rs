@@ -26,6 +26,21 @@ use crate::config::{McpConfig, Mode, OnChange, OnNew};
 use crate::detect::{self, Policy, Scanner};
 use crate::inspect::{Part, Tally};
 use crate::pins::{Pins, Standing, tool_hash};
+use crate::shield::{Decided, Shield, Verdict};
+
+/// note_shield writes the control plane's decision on a call into its audit
+/// record and onto the call, so the answer that comes back names the agent.
+fn note_shield(rec: &mut McpRecord, call: &mut Option<Call>, decision: &'static str, d: &Decided) {
+    rec.decision = Some(decision);
+    rec.decided_by = Some(d.by());
+    rec.approval = d.approval.clone();
+    if d.agent.is_some() {
+        rec.agent = d.agent.clone();
+        if let Some(c) = call.as_mut() {
+            c.agent = d.agent.clone();
+        }
+    }
+}
 
 /// Call is a request from the agent, kept to read its answer.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +48,8 @@ pub struct Call {
     pub id: Value,
     pub method: String,
     pub tool: Option<String>,
+    /// The agent the control plane named, once it has been asked.
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -55,6 +72,7 @@ pub struct Guard {
     audit: Audit,
     classifier: Option<Arc<Classifier>>,
     fail_open: bool,
+    shield: Option<Arc<Shield>>,
 }
 
 impl Guard {
@@ -77,7 +95,15 @@ impl Guard {
             audit,
             classifier: None,
             fail_open: false,
+            shield: None,
         }
+    }
+
+    /// with_shield has the control plane decide each tool call, after this
+    /// guard's own rules and pins (AgentShield).
+    pub fn with_shield(mut self, shield: Option<Arc<Shield>>) -> Self {
+        self.shield = shield;
+        self
     }
 
     /// fail_open lets through what this guard cannot check (a pins file it
@@ -115,13 +141,36 @@ impl Guard {
     }
 
     fn record(&self, direction: &'static str, method: &str) -> McpRecord {
-        McpRecord::new(&self.server, self.transport, direction, method, self.mode)
+        let mut rec = McpRecord::new(&self.server, self.transport, direction, method, self.mode);
+        // A wrap has one agent, which it logs in as.
+        rec.agent = self
+            .shield
+            .as_ref()
+            .and_then(|s| s.agent())
+            .map(str::to_string);
+        rec
+    }
+
+    /// record_call is a record for a message about a call the agent made: it
+    /// names the agent the control plane named for that call.
+    fn record_call(&self, direction: &'static str, call: &Call) -> McpRecord {
+        let mut rec = self.record(direction, &call.method);
+        if call.agent.is_some() {
+            rec.agent = call.agent.clone();
+        }
+        rec
     }
 
     /// from_agent checks a message on its way to the server. The Call is set
     /// for a request, so its answer can be read in context.
     pub fn from_agent(&self, raw: &[u8]) -> (Out, Option<Call>) {
-        let (out, call) = self.check_agent(raw);
+        self.from_agent_as(raw, None)
+    }
+
+    /// from_agent_as is from_agent for an agent that brought a token of its
+    /// own, as an HTTP client does: the control plane is asked on its behalf.
+    pub fn from_agent_as(&self, raw: &[u8], token: Option<&str>) -> (Out, Option<Call>) {
+        let (out, call) = self.check_agent(raw, token);
         (self.as_checked(out, raw), call)
     }
 
@@ -147,7 +196,7 @@ impl Guard {
         }
     }
 
-    fn check_agent(&self, raw: &[u8]) -> (Out, Option<Call>) {
+    fn check_agent(&self, raw: &[u8], token: Option<&str>) -> (Out, Option<Call>) {
         let msg: Value = match serde_json::from_slice(raw) {
             Ok(v) => v,
             Err(e) => {
@@ -196,11 +245,12 @@ impl Guard {
             }
             return (Out::Send(raw.to_vec()), None);
         };
-        let call = obj.get("id").filter(|id| !id.is_null()).map(|id| Call {
+        let mut call = obj.get("id").filter(|id| !id.is_null()).map(|id| Call {
             id: id.clone(),
             method: method.clone(),
             tool: (method == "tools/call")
                 .then(|| msg["params"]["name"].as_str().unwrap_or("").to_string()),
+            agent: None,
         });
         if method != "tools/call" {
             // Every other request goes to the server too: read whole.
@@ -286,6 +336,68 @@ impl Guard {
             rec.action = McpAction::WouldHoldBack;
         }
 
+        // AgentShield: the control plane decides whether this agent may make
+        // the call. It comes after this guard's own rules and pins, so a call
+        // they refuse is never asked about. The arguments sent are the tree
+        // read here, which is also what goes on to the server.
+        if let Some(shield) = &self.shield {
+            let monitor = self.monitor();
+            let verdict = if monitor {
+                shield.observe(token, &self.server, &tool, &args)
+            } else {
+                shield.decide(token, &self.server, &tool, &args)
+            };
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            match verdict {
+                Verdict::Allow(d) => note_shield(&mut rec, &mut call, "allow", &d),
+                Verdict::Deny(d) => {
+                    note_shield(&mut rec, &mut call, "deny", &d);
+                    if !monitor {
+                        rec.action = McpAction::ShieldDenied;
+                        self.audit.log_mcp(rec);
+                        eprintln!("veil mcp {}: denied {tool:?} ({})", self.server, d.by());
+                        let why = format!("VEIL denied this call to {tool}: {}", d.reason);
+                        return (Out::Reply(blocked(&id, &why)), call);
+                    }
+                    if rec.action == McpAction::Forwarded {
+                        rec.action = McpAction::WouldShieldDeny;
+                    }
+                }
+                Verdict::Held(d) => {
+                    note_shield(&mut rec, &mut call, "ask", &d);
+                    if !monitor {
+                        rec.action = McpAction::ShieldHeld;
+                        self.audit.log_mcp(rec);
+                        eprintln!("veil mcp {}: held {tool:?} ({})", self.server, d.by());
+                        let why = format!("VEIL held this call to {tool}: {}", d.reason);
+                        return (Out::Reply(blocked(&id, &why)), call);
+                    }
+                    if rec.action == McpAction::Forwarded {
+                        rec.action = McpAction::WouldShieldHold;
+                    }
+                }
+                Verdict::Unchecked(why) => {
+                    rec.note = Some(why.clone());
+                    if self.fail_open || monitor {
+                        if rec.action == McpAction::Forwarded {
+                            rec.action = McpAction::Unchecked;
+                        }
+                    } else {
+                        rec.action = McpAction::Failed;
+                        self.audit.log_mcp(rec);
+                        eprintln!(
+                            "veil mcp {}: could not ask about {tool:?}: {why}",
+                            self.server
+                        );
+                        let msg = format!(
+                            "VEIL could not ask the control plane about this call to {tool}, so it was not made: {why}"
+                        );
+                        return (Out::Reply(blocked(&id, &msg)), call);
+                    }
+                }
+            }
+        }
+
         // The call goes to someone else's server: scanned whole, like any
         // request. The rules above read the arguments as the agent sent them.
         let mut sent = msg.clone();
@@ -342,6 +454,7 @@ impl Guard {
             id: Value::Null,
             method: String::new(),
             tool: None,
+            agent: None,
         };
         let call = match call {
             Some(c) if is_answer => c,
@@ -368,7 +481,7 @@ impl Guard {
             }
             _ => return self.server_request(raw, msg),
         };
-        let mut rec = self.record("to_agent", &call.method);
+        let mut rec = self.record_call("to_agent", call);
         rec.tool = call.tool.clone();
 
         // A tool list VEIL cannot find the tools in cannot be pin-checked.
@@ -429,7 +542,7 @@ impl Guard {
                             &mut tally,
                             Part::ToolSpec,
                         );
-                        let mut rec = self.record("to_agent", &call.method);
+                        let mut rec = self.record_call("to_agent", call);
                         rec.action = McpAction::Unchecked;
                         rec.note = Some(format!("{note}; passed unpinned, since fail is open"));
                         rec.findings = tally.done(&self.policy);
@@ -735,6 +848,7 @@ mod tests {
 
     struct Setup {
         guard: Guard,
+        audit: std::path::PathBuf,
         _dir: tempfile::TempDir,
     }
 
@@ -760,7 +874,11 @@ mod tests {
             .unwrap();
         std::mem::forget(rt);
         let guard = Guard::new("fs", "stdio", cfg.mcp, cfg.detect, cfg.mode, audit);
-        Setup { guard, _dir: dir }
+        Setup {
+            guard,
+            audit: audit_path,
+            _dir: dir,
+        }
     }
 
     fn call(name: &str, args: Value) -> Vec<u8> {
@@ -836,6 +954,7 @@ action = "deny"
             id: json!(1),
             method: "tools/list".into(),
             tool: None,
+            agent: None,
         }
     }
 
@@ -896,6 +1015,7 @@ action = "deny"
             id: json!(7),
             method: "tools/call".into(),
             tool: Some("read".into()),
+            agent: None,
         };
         let v = sent(s.guard.from_server(result.to_string().as_bytes(), Some(&c)));
         assert_eq!(
@@ -938,6 +1058,7 @@ action = "deny"
             id: json!(7),
             method: "tools/call".into(),
             tool: Some("fetch".into()),
+            agent: None,
         };
         let v = sent(guard.from_server(result.to_string().as_bytes(), Some(&call)));
         assert_eq!(
@@ -967,6 +1088,7 @@ action = "deny"
             id: json!(7),
             method: "tools/call".into(),
             tool: Some("fetch".into()),
+            agent: None,
         };
         let v = sent(guard.from_server(result.to_string().as_bytes(), Some(&call)));
         for b in v["result"]["content"].as_array().unwrap() {
@@ -992,6 +1114,7 @@ action = "deny"
             id: json!(7),
             method: "tools/call".into(),
             tool: Some("fetch".into()),
+            agent: None,
         };
         let v = sent(guard.from_server(result.to_string().as_bytes(), Some(&call)));
         assert_eq!(
@@ -1011,6 +1134,7 @@ action = "deny"
             id: json!(7),
             method: "tools/call".into(),
             tool: Some("t".into()),
+            agent: None,
         };
         assert!(
             !sent(s.guard.from_server(answer.to_string().as_bytes(), Some(&c)))
@@ -1183,6 +1307,364 @@ action = "deny"
                 .unwrap()
                 .contains("cannot check the tool pins"),
             "{v}"
+        );
+    }
+
+    // ---- AgentShield ----
+
+    use crate::config;
+    use crate::shield::testing::{Fake, answer, ask, state};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn shielded(top: &str, fake: &Arc<Fake>) -> Setup {
+        let s = setup_with(top, RULES);
+        let settings = config::Shield {
+            enabled: true,
+            approval_wait: Duration::from_secs(1),
+            cache_allow: Duration::ZERO,
+        };
+        let shield = Arc::new(Shield::new(fake.clone(), &settings));
+        Setup {
+            guard: s
+                .guard
+                .with_shield(Some(shield))
+                .fail_open(top.contains("fail = \"open\"")),
+            audit: s.audit,
+            _dir: s._dir,
+        }
+    }
+
+    /// The audit lines written so far, once there are n of them.
+    fn audit_lines(s: &Setup, n: usize) -> Vec<Value> {
+        for _ in 0..100 {
+            let text = std::fs::read_to_string(&s.audit).unwrap_or_default();
+            let lines: Vec<Value> = text
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect();
+            if lines.len() >= n {
+                return lines;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        panic!("fewer than {n} audit lines");
+    }
+
+    fn tool_error(out: Out) -> String {
+        let Out::Reply(b) = out else {
+            panic!("the call was sent on: {out:?}")
+        };
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn an_allowed_call_goes_on_and_the_audit_names_the_agent_and_who_decided() {
+        let fake = Arc::new(Fake::default());
+        fake.answers
+            .lock()
+            .unwrap()
+            .push(answer("allow", "allowed"));
+        let s = shielded("", &fake);
+        let (out, call_back) = s
+            .guard
+            .from_agent_as(&call("read_file", json!({"path": "src/a"})), Some("tok"));
+        assert!(matches!(out, Out::Send(_)), "{out:?}");
+        assert_eq!(call_back.unwrap().agent.as_deref(), Some("finance-agent"));
+        let asked = fake.asked.lock().unwrap();
+        assert_eq!(
+            asked[0],
+            (
+                "fs".to_string(),
+                "read_file".to_string(),
+                Some("tok".to_string())
+            )
+        );
+        let lines = audit_lines(&s, 1);
+        assert_eq!(lines[0]["agent"], "finance-agent");
+        assert_eq!(lines[0]["decision"], "allow");
+        assert_eq!(lines[0]["decided_by"], "allowed");
+        assert_eq!(lines[0]["action"], "forwarded");
+    }
+
+    #[test]
+    fn a_denied_call_never_reaches_the_server_and_the_agent_is_told_why() {
+        let fake = Arc::new(Fake::default());
+        fake.answers.lock().unwrap().push(answer("deny", "scope"));
+        let s = shielded("", &fake);
+        let text = tool_error(
+            s.guard
+                .from_agent_as(&call("write_file", json!({"path": "src/a"})), Some("tok"))
+                .0,
+        );
+        assert!(
+            text.contains("VEIL denied this call to write_file") && text.contains("deny by scope"),
+            "{text}"
+        );
+        let lines = audit_lines(&s, 1);
+        assert_eq!(lines[0]["action"], "shield_denied");
+        assert_eq!(lines[0]["decision"], "deny");
+        assert_eq!(lines[0]["decided_by"], "scope");
+    }
+
+    #[test]
+    fn veils_own_rules_come_first_and_the_control_plane_is_not_asked() {
+        let fake = Arc::new(Fake::default());
+        let s = shielded("", &fake);
+        let out = s
+            .guard
+            .from_agent_as(
+                &call("write_file", json!({"path": "/etc/hosts", "content": "x"})),
+                Some("tok"),
+            )
+            .0;
+        assert!(tool_error(out).contains("matches the rule"));
+        assert!(fake.asked.lock().unwrap().is_empty());
+        // A message that is not a tool call is not asked about either.
+        let list = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        assert!(matches!(
+            s.guard.from_agent_as(list, Some("tok")).0,
+            Out::Send(_)
+        ));
+        assert!(fake.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_call_a_person_approves_goes_on_with_the_request_in_the_audit() {
+        let fake = Arc::new(Fake::default());
+        fake.answers.lock().unwrap().extend([ask("req1"), {
+            let mut a = answer("allow", "approved").unwrap();
+            a.approval = Some("req1".into());
+            Ok(a)
+        }]);
+        fake.states
+            .lock()
+            .unwrap()
+            .extend([state("pending"), state("approved")]);
+        let s = shielded("", &fake);
+        let (out, _) = s
+            .guard
+            .from_agent_as(&call("read_file", json!({"path": "src/a"})), Some("tok"));
+        assert!(matches!(out, Out::Send(_)), "{out:?}");
+        let lines = audit_lines(&s, 1);
+        assert_eq!(lines[0]["decision"], "allow");
+        assert_eq!(lines[0]["decided_by"], "approved");
+        assert_eq!(lines[0]["approval"], "req1");
+    }
+
+    #[test]
+    fn a_call_nobody_approves_is_held_not_made() {
+        let fake = Arc::new(Fake::default());
+        fake.answers.lock().unwrap().push(ask("req1"));
+        fake.states
+            .lock()
+            .unwrap()
+            .extend((0..40).map(|_| state("pending")));
+        let s = shielded("", &fake);
+        let start = std::time::Instant::now();
+        let text = tool_error(
+            s.guard
+                .from_agent_as(&call("read_file", json!({})), Some("tok"))
+                .0,
+        );
+        assert!(
+            text.contains("VEIL held this call") && text.contains("req1"),
+            "{text}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(4));
+        let lines = audit_lines(&s, 1);
+        assert_eq!(lines[0]["action"], "shield_held");
+        assert_eq!(lines[0]["decision"], "ask");
+        assert_eq!(lines[0]["approval"], "req1");
+    }
+
+    #[test]
+    fn a_denial_by_a_person_is_a_denial() {
+        let fake = Arc::new(Fake::default());
+        fake.answers.lock().unwrap().push(ask("req1"));
+        fake.states.lock().unwrap().push(state("denied"));
+        let s = shielded("", &fake);
+        let text = tool_error(
+            s.guard
+                .from_agent_as(&call("read_file", json!({})), Some("tok"))
+                .0,
+        );
+        assert!(text.contains("a person denied"), "{text}");
+        assert_eq!(audit_lines(&s, 1)[0]["action"], "shield_denied");
+    }
+
+    #[test]
+    fn when_the_control_plane_cannot_be_asked_closed_refuses_and_open_lets_through() {
+        let closed = Arc::new(Fake::default()); // nothing to say: an error
+        let s = shielded("", &closed);
+        let text = tool_error(
+            s.guard
+                .from_agent_as(&call("read_file", json!({})), Some("tok"))
+                .0,
+        );
+        assert!(
+            text.contains("could not ask the control plane") && text.contains("so it was not made"),
+            "{text}"
+        );
+        let lines = audit_lines(&s, 1);
+        assert_eq!(lines[0]["action"], "failed");
+        assert!(lines[0]["note"].as_str().unwrap().contains("nothing left"));
+
+        let open = Arc::new(Fake::default());
+        let s = shielded("fail = \"open\"", &open);
+        let (out, _) = s
+            .guard
+            .from_agent_as(&call("read_file", json!({})), Some("tok"));
+        assert!(matches!(out, Out::Send(_)), "{out:?}");
+        let lines = audit_lines(&s, 1);
+        assert_eq!(lines[0]["action"], "unchecked");
+        assert!(lines[0]["note"].as_str().is_some());
+    }
+
+    #[test]
+    fn monitor_mode_decides_and_logs_but_never_blocks_or_waits() {
+        let fake = Arc::new(Fake::default());
+        fake.answers
+            .lock()
+            .unwrap()
+            .extend([answer("deny", "scope"), ask("req1")]);
+        let s = shielded("mode = \"monitor\"", &fake);
+        let c = call("read_file", json!({"path": "src/a"}));
+        let start = std::time::Instant::now();
+        assert_eq!(
+            s.guard.from_agent_as(&c, Some("tok")).0,
+            Out::Send(c.clone())
+        );
+        assert_eq!(
+            s.guard.from_agent_as(&c, Some("tok")).0,
+            Out::Send(c.clone())
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "monitor mode waited for a person"
+        );
+        assert!(
+            fake.states.lock().unwrap().is_empty()
+                && fake.waits.load(std::sync::atomic::Ordering::SeqCst) == 0
+        );
+        let lines = audit_lines(&s, 2);
+        assert_eq!(lines[0]["action"], "would_shield_deny");
+        assert_eq!(lines[1]["action"], "would_shield_hold");
+    }
+
+    #[test]
+    fn what_the_control_plane_judges_is_what_goes_on_to_the_server() {
+        let fake = Arc::new(Fake::default());
+        fake.answers
+            .lock()
+            .unwrap()
+            .push(answer("allow", "allowed"));
+        let s = shielded("", &fake);
+        // A key given twice, and spacing: the control plane is sent the tree VEIL
+        // read, and the server is sent that same tree, not the agent's bytes.
+        let raw = br#"{"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":"read_file","arguments":{"path":"src/ok", "path":"src/other"}}}"#;
+        let (out, _) = s.guard.from_agent_as(raw, Some("tok"));
+        let Out::Send(b) = out else { panic!("{out:?}") };
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["params"]["arguments"]["path"], "src/other");
+        assert_ne!(b, raw.to_vec(), "the agent's raw bytes went on");
+        assert_eq!(String::from_utf8(b).unwrap().matches("\"path\"").count(), 1);
+    }
+
+    #[test]
+    fn a_wrap_with_no_agent_token_asks_without_one_and_a_plane_without_a_shield_asks_nobody() {
+        let fake = Arc::new(Fake::default());
+        fake.answers
+            .lock()
+            .unwrap()
+            .push(answer("deny", "anonymous"));
+        let s = shielded("", &fake);
+        tool_error(s.guard.from_agent(&call("read_file", json!({}))).0);
+        assert_eq!(fake.asked.lock().unwrap()[0].2, None);
+        // Without a shield nothing is asked, and the audit has no agent.
+        let plain = setup("");
+        let (out, c) = plain.guard.from_agent(&call("read_file", json!({})));
+        assert!(matches!(out, Out::Send(_)));
+        assert_eq!(c.unwrap().agent, None);
+        let lines = audit_lines(&plain, 0);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.get("agent").is_none() && l.get("decision").is_none())
+        );
+    }
+
+    #[test]
+    fn what_comes_back_for_a_call_is_logged_under_its_agent() {
+        let fake = Arc::new(Fake::default());
+        fake.answers
+            .lock()
+            .unwrap()
+            .push(answer("allow", "allowed"));
+        let s = shielded("", &fake);
+        let (_, c) = s
+            .guard
+            .from_agent_as(&call("read_file", json!({"path": "src/a"})), Some("tok"));
+        let c = c.unwrap();
+        // A tool result that carries a secret: its finding is on the audit line of the agent.
+        let result = json!({"jsonrpc": "2.0", "id": 7, "result": {"content": [{"type": "text", "text": aws()}]}});
+        s.guard.from_server(result.to_string().as_bytes(), Some(&c));
+        let lines = audit_lines(&s, 2);
+        let back = lines
+            .iter()
+            .find(|l| l["direction"] == "to_agent")
+            .expect("a line for the answer");
+        assert_eq!(back["agent"], "finance-agent");
+        assert!(
+            back["findings"].as_array().is_some_and(|f| !f.is_empty()),
+            "{back}"
+        );
+    }
+
+    #[test]
+    fn a_wrap_that_runs_for_an_agent_names_it_on_every_record() {
+        let fake = Arc::new(Fake::default());
+        fake.logins.lock().unwrap().push(Ok(crate::shield::Login {
+            token: "wrap-token".into(),
+            expires_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+                + 300_000,
+        }));
+        fake.answers
+            .lock()
+            .unwrap()
+            .push(answer("allow", "allowed"));
+        let s = setup_with("", RULES);
+        let settings = config::Shield {
+            enabled: true,
+            approval_wait: Duration::from_secs(1),
+            cache_allow: Duration::ZERO,
+        };
+        let shield = Shield::new(fake.clone(), &settings).with_identity(
+            crate::shield::Identity::from_seed("finance-agent", &[3u8; 32], vec![]).unwrap(),
+        );
+        let s = Setup {
+            guard: s.guard.with_shield(Some(Arc::new(shield))),
+            audit: s.audit,
+            _dir: s._dir,
+        };
+        // A call, and a message the guard cannot read: both are on the agent's name.
+        let (_, c) = s
+            .guard
+            .from_agent(&call("read_file", json!({"path": "src/a"})));
+        assert!(c.is_some());
+        s.guard.from_agent(b"not json");
+        let lines = audit_lines(&s, 2);
+        assert!(
+            lines.iter().all(|l| l["agent"] == "finance-agent"),
+            "{lines:?}"
         );
     }
 }

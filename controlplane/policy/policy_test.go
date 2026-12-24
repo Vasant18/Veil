@@ -94,6 +94,10 @@ action = "drop"
 model = "models/x"
 threshold = 1.5
 
+[agentshield]
+enabled = true
+approval_wait = "30s"
+
 [[routes]]
 prefix = "/"
 upstream = "https://api.anthropic.com"
@@ -106,6 +110,7 @@ upstream = "https://api.anthropic.com"
 		"routes is a data plane's routes",
 		"mcp.pins is a data plane's pins file",
 		"classifier.model is a data plane's model directory",
+		"agentshield is whether a data plane asks the control plane about tool calls",
 		`mode = "strict"`,
 		`detect.secrets = "block"`,
 		`"no deletes" is named twice`,
@@ -119,6 +124,9 @@ upstream = "https://api.anthropic.com"
 	}
 	if strings.Contains(err.Error(), "is not a policy key") {
 		t.Errorf("local keys are reported as local, not unknown:\n%v", err)
+	}
+	if strings.Contains(err.Error(), "agentshield.") {
+		t.Errorf("a local table's own keys are not reported one by one:\n%v", err)
 	}
 }
 

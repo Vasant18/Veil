@@ -82,6 +82,7 @@ var local = map[string]string{
 	"classifier.model":   "a data plane's model directory",
 	"classifier.threads": "a data plane's thread count",
 	"classifier.cache":   "a data plane's cache size",
+	"agentshield":        "whether a data plane asks the control plane about tool calls",
 }
 
 // Parse reads and checks a policy. Every mistake is reported at once.
@@ -117,6 +118,16 @@ func Parse(text []byte) (*Policy, error) {
 		return nil, errors.Join(errs...)
 	}
 	return &p, nil
+}
+
+// isLocal reports whether a key is a data plane's own, or inside one.
+func isLocal(key string) bool {
+	for k := range local {
+		if key == k || strings.HasPrefix(key, k+".") {
+			return true
+		}
+	}
+	return false
 }
 
 func has(m map[string]any, dotted string) bool {

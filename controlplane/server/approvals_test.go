@@ -138,7 +138,7 @@ func TestAnApprovedCallRetriedAtOnceGoesThroughAndSpendsIt(t *testing.T) {
 	a := s.askForMail(t, tok, outside)
 	s.vote(t, carolToken, a.Approval, "approve", "")
 	b := s.askForMail(t, tok, outside)
-	if b.Effect != authz.Allow || b.Step != authz.StepApproved || !strings.Contains(b.Reason, "carol") || !strings.Contains(b.Reason, a.Approval) {
+	if b.Effect != authz.Allow || b.Step != authz.StepApproved || b.Approval != a.Approval || !strings.Contains(b.Reason, "carol") || !strings.Contains(b.Reason, a.Approval) {
 		t.Fatalf("%+v", b)
 	}
 	if got := s.lastDecision(t); got.Approval != a.Approval || got.Decision != "allow" {

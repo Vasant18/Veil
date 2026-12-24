@@ -16,6 +16,7 @@
 //! ```
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use hyper::Uri;
 use serde::{Deserialize, Serialize};
@@ -125,6 +126,87 @@ pub struct McpConfig {
     pub rules: Rules,
 }
 
+/// The `[agentshield]` section, as written.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShieldFile {
+    #[serde(default)]
+    enabled: bool,
+    approval_wait: Option<String>,
+    cache_allow: Option<String>,
+}
+
+/// AgentShield's settings: whether this data plane asks the control plane
+/// about each tool call, how long it holds a call for a person, and how long it
+/// may remember an allow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shield {
+    pub enabled: bool,
+    /// The longest a call is held waiting for a person to approve it.
+    pub approval_wait: Duration,
+    /// How long an allow may be reused for an identical call. Zero, the
+    /// default, asks the control plane every time, so every call is decided and
+    /// written to its decision log.
+    pub cache_allow: Duration,
+}
+
+impl Default for Shield {
+    fn default() -> Self {
+        Shield {
+            enabled: false,
+            approval_wait: Duration::from_secs(60),
+            cache_allow: Duration::ZERO,
+        }
+    }
+}
+
+const MAX_APPROVAL_WAIT: Duration = Duration::from_secs(600);
+const MAX_CACHE_ALLOW: Duration = Duration::from_secs(60);
+
+/// duration reads 250ms, 30s, 5m or 1h.
+fn duration(key: &str, text: &str) -> Result<Duration, String> {
+    let bad = || format!("{key} = {text:?}: want a number and ms, s, m or h, like 30s");
+    let (digits, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit()).ok_or_else(bad)?);
+    let n: u64 = digits.parse().map_err(|_| bad())?;
+    let scale = match unit {
+        "ms" => return Ok(Duration::from_millis(n)),
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        _ => return Err(bad()),
+    };
+    n.checked_mul(scale)
+        .map(Duration::from_secs)
+        .ok_or_else(bad)
+}
+
+impl ShieldFile {
+    fn build(self, control: bool) -> Result<Shield, String> {
+        let mut s = Shield {
+            enabled: self.enabled,
+            ..Shield::default()
+        };
+        if let Some(t) = &self.approval_wait {
+            s.approval_wait = duration("agentshield.approval_wait", t)?;
+            if s.approval_wait < Duration::from_secs(1) || s.approval_wait > MAX_APPROVAL_WAIT {
+                return Err("agentshield.approval_wait: want 1s to 10m".into());
+            }
+        }
+        if let Some(t) = &self.cache_allow {
+            s.cache_allow = duration("agentshield.cache_allow", t)?;
+            if s.cache_allow > MAX_CACHE_ALLOW {
+                return Err("agentshield.cache_allow: at most 1m".into());
+            }
+        }
+        if s.enabled && !control {
+            return Err(
+                "agentshield is on, and it asks a control plane: add a [control] section".into(),
+            );
+        }
+        Ok(s)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
@@ -146,6 +228,8 @@ struct File {
     #[serde(default)]
     routes: Vec<RouteFile>,
     control: Option<ControlFile>,
+    #[serde(default)]
+    agentshield: ShieldFile,
 }
 
 #[derive(Debug, Deserialize)]
@@ -190,6 +274,7 @@ pub const LOCAL_KEYS: &[&str] = &[
     "classifier.model",
     "classifier.threads",
     "classifier.cache",
+    "agentshield",
 ];
 
 #[derive(Debug, Deserialize)]
@@ -240,6 +325,7 @@ pub struct Config {
     pub classifier: crate::classify::Settings,
     pub routes: Vec<Route>,
     pub control: Option<Control>,
+    pub shield: Shield,
 }
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
@@ -250,6 +336,7 @@ impl Config {
     /// to the Anthropic API.
     pub fn parse(text: &str) -> Result<Config, String> {
         let f: File = toml::from_str(text).map_err(|e| e.to_string())?;
+        let shield = f.agentshield.build(f.control.is_some())?;
         let listen = f.listen.as_deref().unwrap_or(DEFAULT_LISTEN);
         let mut cfg = Config {
             listen: listen
@@ -283,6 +370,7 @@ impl Config {
                 rules: Rules::compile(f.mcp.rules, f.mcp.default)?,
             },
             routes: Vec::new(),
+            shield,
             control: match f.control {
                 None => None,
                 Some(c) => {
@@ -682,5 +770,95 @@ action = "deny"
         }
         let c = Config::parse("listen = \"0.0.0.0:8787\"\n[[routes]]\nprefix = \"/\"\nupstream = \"http://gpu-box:8000\"").unwrap();
         assert_eq!(c.warnings().len(), 2);
+    }
+
+    const CONTROL: &str = "[control]\nurl = \"http://127.0.0.1:8790\"\n";
+
+    #[test]
+    fn agentshield_is_off_by_default_and_changes_nothing_when_off() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.shield, Shield::default());
+        assert!(!c.shield.enabled);
+        assert_eq!(c.shield.approval_wait, Duration::from_secs(60));
+        assert_eq!(c.shield.cache_allow, Duration::ZERO);
+        // Written out but off, with or without a control plane.
+        assert!(
+            !Config::parse("[agentshield]\nenabled = false")
+                .unwrap()
+                .shield
+                .enabled
+        );
+    }
+
+    #[test]
+    fn agentshield_reads_its_settings() {
+        let c = Config::parse(&format!(
+            "{CONTROL}[agentshield]\nenabled = true\napproval_wait = \"2m\"\ncache_allow = \"5s\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            c.shield,
+            Shield {
+                enabled: true,
+                approval_wait: Duration::from_secs(120),
+                cache_allow: Duration::from_secs(5),
+            }
+        );
+        // A wait is whole seconds or more.
+        assert!(
+            Config::parse(&format!(
+                "{CONTROL}[agentshield]\nenabled = true\napproval_wait = \"1500ms\""
+            ))
+            .is_ok()
+        );
+        let err = Config::parse(&format!(
+            "{CONTROL}[agentshield]\nenabled = true\napproval_wait = \"500ms\""
+        ))
+        .unwrap_err();
+        assert!(err.contains("1s to 10m"), "{err}");
+    }
+
+    #[test]
+    fn agentshield_mistakes_are_errors() {
+        let err = Config::parse("[agentshield]\nenabled = true").unwrap_err();
+        assert!(err.contains("[control]"), "{err}");
+        for (text, want) in [
+            ("[agentshield]\nenabled = 1", "invalid type"),
+            ("[agentshield]\ncolour = 1", "unknown field"),
+            ("[agentshield]\napproval_wait = \"soon\"", "want a number"),
+            ("[agentshield]\napproval_wait = \"5\"", "want a number"),
+            ("[agentshield]\napproval_wait = \"0s\"", "1s to 10m"),
+            ("[agentshield]\napproval_wait = \"11m\"", "1s to 10m"),
+            ("[agentshield]\napproval_wait = \"-5s\"", "want a number"),
+            ("[agentshield]\ncache_allow = \"2m\"", "at most 1m"),
+            (
+                "[agentshield]\ncache_allow = \"99999999999999999999s\"",
+                "want a number",
+            ),
+            ("[agentshield]\ncache_allow = \"5d\"", "want a number"),
+        ] {
+            let err = Config::parse(&format!("{CONTROL}{text}")).unwrap_err();
+            assert!(err.contains(want), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_policy_cannot_turn_agentshield_on_or_off() {
+        let local = CONTROL.to_string();
+        for policy in [
+            "[agentshield]\nenabled = true",
+            "[agentshield]\nenabled = false",
+            "[agentshield]\napproval_wait = \"1s\"",
+        ] {
+            let err = Config::with_policy(&local, policy).unwrap_err();
+            assert!(
+                err.contains("agentshield") && err.contains("this data plane's own"),
+                "{policy}: {err}"
+            );
+        }
+        // And what the local config sets survives a policy that sets other things.
+        let local = format!("{CONTROL}[agentshield]\nenabled = true\n");
+        let c = Config::with_policy(&local, "mode = \"monitor\"").unwrap();
+        assert!(c.shield.enabled);
     }
 }

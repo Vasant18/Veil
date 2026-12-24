@@ -403,6 +403,7 @@ mod tests {
             id: json!(4),
             method: "tools/call".into(),
             tool: Some("search".into()),
+            agent: None,
         }
     }
 
