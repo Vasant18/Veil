@@ -55,6 +55,10 @@ type Server struct {
 	authzCache policyCache
 	recordArgs bool
 	agentLocks sync.Map
+
+	approvers []planeCred
+	apMu      sync.Mutex
+	apChanged chan struct{}
 }
 
 type planeCred struct {
@@ -129,6 +133,11 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /v1/decisions/checkpoint", s.forceCheckpoint)
 	admin("POST /v1/authz/dryrun", s.dryrunAuthz)
 	admin("GET /v1/agents/{name}/risk", s.agentRisk)
+	mux.Handle("GET /v1/approvals", s.adminOrApprover(http.HandlerFunc(s.listApprovals)))
+	mux.Handle("GET /v1/approvals/{id}", s.adminOrApprover(http.HandlerFunc(s.getApproval)))
+	mux.Handle("POST /v1/approvals/{id}/approve", s.approverAuth(s.vote("approve")))
+	mux.Handle("POST /v1/approvals/{id}/deny", s.approverAuth(s.vote("deny")))
+	plane("GET /v1/plane/approvals/{id}", s.planeApproval)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return mux
 }

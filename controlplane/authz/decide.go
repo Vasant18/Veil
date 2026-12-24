@@ -24,6 +24,7 @@ const (
 	StepAllowRule  = "allow-rule"
 	StepAllowed    = "allowed"
 	StepApproved   = "approved"
+	StepDenied     = "approval-denied"
 	StepBadRequest = "bad-request"
 )
 

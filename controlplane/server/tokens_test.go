@@ -18,6 +18,12 @@ import (
 	"github.com/Vasant18/veil/controlplane/token"
 )
 
+const (
+	carolToken = "approver-carol-0123456789"
+	daveToken  = "approver-dave-0123456789"
+	aliceToken = "approver-alice-0123456789"
+)
+
 var epoch = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 
 type shield struct {
@@ -60,6 +66,9 @@ func startShield(t *testing.T) *shield {
 		t.Fatal(err)
 	}
 	srv.SetIssuer(iss)
+	if err := srv.SetApprovers(map[string]string{"carol": carolToken, "dave": daveToken, "alice": aliceToken}); err != nil {
+		t.Fatal(err)
+	}
 	sh.Server = httptest.NewServer(srv.Handler())
 	t.Cleanup(func() { sh.Close(); st.Close() })
 

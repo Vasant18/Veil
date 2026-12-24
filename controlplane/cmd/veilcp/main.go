@@ -38,6 +38,7 @@ func main() {
 	key := flag.String("tls-key", "", "TLS key file")
 	keep := flag.Duration("keep-audit", 30*24*time.Hour, "how long audit lines are kept")
 	planesFile := flag.String("planes", "planes.txt", "the data planes, one a line: name and token")
+	approversFile := flag.String("approvers", "", "the people who may approve calls, one a line: name and token; with -issuer-key. Their tokens must differ from the admin's and every data plane's")
 	recordArgs := flag.Bool("record-args", false, "keep each call's arguments in the decision log, redacted, so a policy can be replayed against them; the log keeps only their hash otherwise")
 	issuerKey := flag.String("issuer-key", "", "the file that holds the keys that sign agent tokens, made if missing; without it agent tokens are off")
 	flag.Parse()
@@ -50,7 +51,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer st.Close()
-	planes, err := readPlanes(*planesFile)
+	planes, err := readTokens(*planesFile, "plane")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -66,9 +67,19 @@ func main() {
 		}
 		srv.SetIssuer(iss)
 		srv.SetRecordArgs(*recordArgs)
+		if *approversFile != "" {
+			approvers, err := readTokens(*approversFile, "approver")
+			if err != nil {
+				log.Fatal(err)
+			}
+			if err := srv.SetApprovers(approvers); err != nil {
+				log.Fatal(err)
+			}
+			log.Printf("%d approvers in %s", len(approvers), *approversFile)
+		}
 		log.Printf("agent tokens on, signed with the keys in %s", *issuerKey)
-	} else if *recordArgs {
-		log.Fatal("-record-args needs -issuer-key: there is no decision log without it")
+	} else if *recordArgs || *approversFile != "" {
+		log.Fatal("-record-args and -approvers need -issuer-key: agent tokens, and so approvals and the decision log, are off without it")
 	}
 	tls := *cert != "" && *key != ""
 	if host, _, err := net.SplitHostPort(*listen); err == nil && !tls {
@@ -124,8 +135,8 @@ func main() {
 	log.Print("stopped")
 }
 
-// readPlanes reads name-and-token lines; # starts a comment.
-func readPlanes(path string) (map[string]string, error) {
+// readTokens reads name-and-token lines; # starts a comment.
+func readTokens(path, what string) (map[string]string, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -148,7 +159,7 @@ func readPlanes(path string) (map[string]string, error) {
 			return nil, fmt.Errorf("%s:%d: want a name and a token", path, i+1)
 		}
 		if _, dup := planes[fields[0]]; dup {
-			return nil, fmt.Errorf("%s:%d: plane %s is listed twice", path, i+1, fields[0])
+			return nil, fmt.Errorf("%s:%d: %s %s is listed twice", path, i+1, what, fields[0])
 		}
 		planes[fields[0]] = fields[1]
 	}

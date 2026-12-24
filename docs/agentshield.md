@@ -244,27 +244,48 @@ What remains: a data plane that does serve an agent can still report findings
 for it, within the bounds above; the control plane cannot check that a finding
 happened. Two planes that both serve one agent both count for it.
 
-### Approvals (`controlplane/approvals`)
+### Approvals (`controlplane/store`, `controlplane/server`)
 
 An `ask` decision creates an approval request bound to exactly that call: the
 agent, the data plane, the server, the tool and the SHA-256 of the canonical
-arguments.
+arguments (keys in order, no spacing, so the same call spelled two ways is one
+call). The request also keeps a redacted copy of the arguments, so the person
+who answers can see what they are saying yes to; requests older than a week are
+dropped.
 
-- **The data plane holds the call** and waits (long-poll) up to
-  `approval_wait` (60 s by default). If the request is approved in time, the
-  call goes through. If it is denied, or nobody decides, the agent gets a
-  tool error that names the request, and an identical call made after an
-  approval goes straight through.
-- **One approval is one call.** An approval lets through one call, once,
-  within `approval_ttl`. A changed argument is a different call.
-- **Approvers** are named people with their own tokens (`-approvers
-  approvers.txt`, the same way planes have theirs):
-  - `veilctl approvals`;
-  - `veilctl approve <id> [--note]`;
-  - `veilctl deny <id>`.
+- **Asking again is the same request.** A call that already has a waiting
+  request gets that request's id, not a new one.
+- **The data plane holds the call** and waits on
+  `GET /v1/plane/approvals/{id}?wait=` (a long-poll that wakes when a person
+  answers; only the plane that asked may read it) up to `approval_wait`, 60
+  seconds by default. If the request is approved in time the call goes through;
+  if it is denied, or nobody answers, the agent gets a tool error that names the
+  request.
+- **One approval is one call, once.** Spending it, by the data plane's wait or
+  by the agent retrying the identical call, is one atomic step that only one
+  caller can win, and only before the request expires (`approval_ttl`, 10
+  minutes by default). A call with any other argument, agent, plane or tool is
+  a different call and asks afresh. An approval still loses to the policy: a
+  deny rule added after the approval denies the call, and the approval stays
+  unspent.
+- **A denial stands.** A call a person denied is denied, with their note, until
+  that request runs out; asking again does not make new requests for someone to
+  wear down.
+- **Approvers** are named people with a token of their own (`-approvers
+  approvers.txt`, one `name token` a line like `-planes`), which must differ
+  from the admin's, every data plane's and each other's. `veilctl approvals`
+  lists what waits; `veilctl approve <id> [--note]` and `veilctl deny <id>`
+  answer. The admin can read requests but cannot answer them, and neither can a
+  data plane or an agent: only an approver's token says yes or no.
+- **Quorum.** `approvers = N` in the policy is how many different people must
+  approve; one no ends the request at once. The same person counts once. Where
+  more than one must agree, the agent's owner may not be one of them (compared
+  without regard to case); where one is enough, the owner may approve. A person
+  is an approver name, so give each person one token.
 
-  An approver cannot approve a call by an agent they own when
-  `approvers > 1`, and the same person counts once.
+Every step is in the decision log: `approval.request`, `approval.approve` or
+`approval.deny`, `approval.grant` when enough have approved, and `approval.use`
+(by the wait or by a retried call).
 
 ### Decision log (`controlplane/decisions`)
 
@@ -440,7 +461,7 @@ Tests use WAYNE's scripted model. A real model key is read only from
 | Authorization policy and decisions | done |
 | Decision log and checkpoints | done |
 | Risk score | done |
-| Approvals | planned |
+| Approvals | done |
 | Data plane enforcement (wrap and HTTP) | planned |
 | veilctl commands | planned |
 | Policy assistant | planned |

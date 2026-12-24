@@ -167,11 +167,13 @@ func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// Tidy erases issuer seeds nothing can still depend on.
+// Tidy erases issuer seeds nothing can still depend on, and drops requests
+// that ran out long ago.
 func (s *Server) Tidy() error {
 	if s.issuer == nil {
 		return nil
 	}
+	s.tidyApprovals(context.Background())
 	return s.issuer.Tidy(s.now())
 }
 

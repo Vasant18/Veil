@@ -183,6 +183,10 @@ type authorizeBody struct {
 type Answer struct {
 	authz.Decision
 	Agent string `json:"agent,omitempty"`
+	// Approval names the request a person is asked to answer, when the
+	// decision is to ask, and ExpiresMs is when it runs out.
+	Approval  string `json:"approval,omitempty"`
+	ExpiresMs int64  `json:"expires_ms,omitempty"`
 }
 
 // authorize decides one tool call. The data plane sends what the agent sent;
@@ -275,12 +279,20 @@ func (s *Server) decide(ctx context.Context, plane string, b authorizeBody) (Ans
 		Agent: agent, Claims: claims, Plane: plane, Server: b.Server, Tool: b.Tool, Args: b.Args,
 		Risk: authzRisk(score), Now: now,
 	})
+	ans := Answer{Decision: d, Agent: agent.Name}
+	if d.Effect == authz.Ask {
+		var id string
+		if ans, id, err = s.settleAsk(ctx, policy, agent, plane, b, d, now); err != nil {
+			return Answer{}, err
+		}
+		d, body.Approval = ans.Decision, id
+	}
 	// A call refused for the agent's risk does not add to its risk: that
 	// would keep a quiet agent locked out for as long as it asked.
 	if err := s.store.NoteCall(ctx, plane, agent.Name, b.Server, b.Tool, d.Effect == authz.Deny && d.Step != authz.StepRiskDeny, now); err != nil {
 		return Answer{}, err
 	}
-	return finish(Answer{Decision: d, Agent: agent.Name})
+	return finish(ans)
 }
 
 // explain says what the active policy, or a version of it, would decide for
