@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1640" height="1190" viewBox="0 0 1640 1190">
+<defs><marker id="h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><rect x="2" y="2" width="6" height="6" fill="context-stroke"/></marker></defs>
+<rect width="1640" height="1190" fill="#050805"/>
+<rect x="40" y="130" width="380" height="400" rx="0" fill="none" fill-opacity="1.00" stroke="#ffb000" stroke-width="1"/>
+<rect x="45" y="135" width="370" height="390" rx="0" fill="none" fill-opacity="1.00" stroke="#ffb000" stroke-width="1"/>
+<rect x="540" y="130" width="540" height="400" rx="0" fill="none" fill-opacity="1.00" stroke="#ff4f5e" stroke-width="1"/>
+<rect x="545" y="135" width="530" height="390" rx="0" fill="none" fill-opacity="1.00" stroke="#ff4f5e" stroke-width="1"/>
+<rect x="1240" y="300" width="360" height="230" rx="0" fill="none" fill-opacity="1.00" stroke="#00d0ff" stroke-width="1"/>
+<rect x="1245" y="305" width="350" height="220" rx="0" fill="none" fill-opacity="1.00" stroke="#00d0ff" stroke-width="1"/>
+<rect x="540" y="600" width="740" height="520" rx="0" fill="none" fill-opacity="1.00" stroke="#39ff88" stroke-width="1"/>
+<rect x="545" y="605" width="730" height="510" rx="0" fill="none" fill-opacity="1.00" stroke="#39ff88" stroke-width="1"/>
+<rect x="1330" y="780" width="270" height="190" rx="0" fill="none" fill-opacity="1.00" stroke="#c0c0c0" stroke-width="1"/>
+<rect x="1335" y="785" width="260" height="180" rx="0" fill="none" fill-opacity="1.00" stroke="#c0c0c0" stroke-width="1"/>
+<rect x="70" y="190" width="320" height="100" rx="0" fill="#050805" fill-opacity="1.00" stroke="#ffb000" stroke-width="1.5"/>
+<rect x="70" y="340" width="320" height="121" rx="0" fill="#050805" fill-opacity="1.00" stroke="#ffb000" stroke-width="1.5"/>
+<rect x="570" y="190" width="480" height="121" rx="0" fill="#050805" fill-opacity="1.00" stroke="#ff4f5e" stroke-width="1.5"/>
+<rect x="570" y="340" width="480" height="163" rx="0" fill="#050805" fill-opacity="1.00" stroke="#ff4f5e" stroke-width="1.5"/>
+<rect x="1270" y="340" width="300" height="100" rx="0" fill="#050805" fill-opacity="1.00" stroke="#00d0ff" stroke-width="1.5"/>
+<rect x="570" y="660" width="340" height="121" rx="0" fill="#050805" fill-opacity="1.00" stroke="#39ff88" stroke-width="1.5"/>
+<rect x="940" y="660" width="310" height="121" rx="0" fill="#050805" fill-opacity="1.00" stroke="#39ff88" stroke-width="1.5"/>
+<rect x="570" y="830" width="340" height="121" rx="0" fill="#050805" fill-opacity="1.00" stroke="#39ff88" stroke-width="1.5"/>
+<rect x="940" y="830" width="310" height="121" rx="0" fill="#050805" fill-opacity="1.00" stroke="#39ff88" stroke-width="1.5"/>
+<rect x="570" y="990" width="680" height="100" rx="0" fill="#050805" fill-opacity="1.00" stroke="#39ff88" stroke-width="1.5"/>
+<rect x="1350" y="830" width="230" height="100" rx="0" fill="#050805" fill-opacity="1.00" stroke="#c0c0c0" stroke-width="1.5"/>
+<text x="40" y="62.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="28" fill="#d7ffe4" font-weight="bold">AgentShield</text>
+<text x="40" y="93.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="15" fill="#7fcf9a">Who made the call, and may they: the control plane decides every tool call, the data plane enforces it</text>
+<text x="56" y="154.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#ffb000" font-weight="bold">AGENT HOST</text>
+<text x="556" y="154.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#ff4f5e" font-weight="bold">DATA PLANE: veil</text>
+<text x="1256" y="324.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#00d0ff" font-weight="bold">WHAT IT CALLS</text>
+<text x="556" y="624.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#39ff88" font-weight="bold">CONTROL PLANE: veilcp</text>
+<text x="1346" y="804.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#c0c0c0" font-weight="bold">PEOPLE</text>
+<text x="86" y="222.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="20" fill="#d7ffe4" font-weight="600">Agent</text>
+<text x="86" y="250.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">Claude Code, WAYNE, ...</text>
+<text x="86" y="271.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">holds its own Ed25519 key</text>
+<text x="86" y="372.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="20" fill="#d7ffe4" font-weight="600">veil mcp wrap</text>
+<text x="86" y="400.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">--agent NAME --agent-key F</text>
+<text x="86" y="421.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">logs in, keeps a fresh token,</text>
+<text x="86" y="442.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">asks about each call</text>
+<text x="586" y="222.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="20" fill="#d7ffe4" font-weight="600">VEIL's own checks first</text>
+<text x="586" y="250.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">rules, pins, scanning:</text>
+<text x="586" y="271.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">a call they refuse is never</text>
+<text x="586" y="292.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">sent to the control plane</text>
+<text x="586" y="372.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="20" fill="#d7ffe4" font-weight="600">AgentShield guard</text>
+<text x="586" y="400.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">asks the control plane about</text>
+<text x="586" y="421.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">every tool call and enforces</text>
+<text x="586" y="442.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">the answer: allow forwards,</text>
+<text x="586" y="463.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">deny returns a tool error,</text>
+<text x="586" y="484.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">ask holds the call</text>
+<text x="1286" y="372.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="20" fill="#d7ffe4" font-weight="600">MCP server</text>
+<text x="1286" y="400.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">files, mail, db, ...</text>
+<text x="1286" y="421.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">sees only allowed calls</text>
+<text x="586" y="692.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="20" fill="#d7ffe4" font-weight="600">Agents and tokens</text>
+<text x="586" y="720.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">registry, keys, roles;</text>
+<text x="586" y="741.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">a login gets a token of</text>
+<text x="586" y="762.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">minutes: scoped, revocable</text>
+<text x="956" y="692.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="20" fill="#d7ffe4" font-weight="600">Authorization policy</text>
+<text x="956" y="720.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">roles and CEL rules decide:</text>
+<text x="956" y="741.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">deny, scope, risk, ask, allow</text>
+<text x="956" y="762.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">every answer says why</text>
+<text x="586" y="862.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="20" fill="#d7ffe4" font-weight="600">Risk score</text>
+<text x="586" y="890.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">denied calls, findings, first</text>
+<text x="586" y="911.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">use, bursts, agent tier:</text>
+<text x="586" y="932.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">it tightens what is allowed</text>
+<text x="956" y="862.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="20" fill="#d7ffe4" font-weight="600">Approvals</text>
+<text x="956" y="890.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">an ask waits for a person;</text>
+<text x="956" y="911.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">one approval is one call,</text>
+<text x="956" y="932.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">for those exact arguments</text>
+<text x="586" y="1022.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="20" fill="#d7ffe4" font-weight="600">Decision log</text>
+<text x="586" y="1050.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">every decision in a hash chain,</text>
+<text x="586" y="1071.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">with checkpoints signed by the issuer key</text>
+<text x="1366" y="862.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="20" fill="#d7ffe4" font-weight="600">Approvers</text>
+<text x="1366" y="890.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">veilctl approve / deny</text>
+<text x="1366" y="911.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="14" fill="#7fcf9a">tokens of their own</text>
+<path d="M230.0,290.0 L230.0,340.0" fill="none" stroke="#39ff88" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#h)"/>
+<text x="244" y="317.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="13" fill="#7fcf9a">tool call</text>
+<path d="M390.0,410.0 L570.0,410.0" fill="none" stroke="#39ff88" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#h)"/>
+<text x="402" y="395.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="13" fill="#7fcf9a">call + token</text>
+<path d="M1050.0,400.0 L1270.0,400.0" fill="none" stroke="#39ff88" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#h)"/>
+<text x="1100" y="385.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="13" fill="#7fcf9a">allowed call</text>
+<path d="M980.0,503.0 L980.0,660.0" fill="none" stroke="#39ff88" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#h)" marker-start="url(#h)"/>
+<text x="992" y="573.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="13" fill="#7fcf9a">authorize? allow, deny or ask</text>
+<path d="M230.0,461.0 L230.0,720.0 L570.0,720.0" fill="none" stroke="#39ff88" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#h)"/>
+<text x="244" y="703.0" font-family="Menlo, 'DejaVu Sans Mono', monospace" font-size="13" fill="#7fcf9a">login: a request signed with its key</text>
+<path d="M1350.0,890.0 L1250.0,890.0" fill="none" stroke="#39ff88" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#h)" marker-start="url(#h)"/>
+</svg>
