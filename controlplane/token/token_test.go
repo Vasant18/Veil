@@ -1,11 +1,13 @@
 package token
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -311,6 +313,51 @@ func FuzzVerify(f *testing.F) {
 		c, err := i.Verify(s, t0)
 		if err == nil && (c == nil || c.Sub == "") {
 			t.Errorf("accepted %q without a subject", s)
+		}
+	})
+}
+
+// FuzzLogin reads a login body the way the control plane does: whatever it
+// holds, opening and checking it never panics, and a request that opens has
+// been read strictly (nothing was dropped) and is one an agent could have
+// signed.
+func FuzzLogin(f *testing.F) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	_ = pub
+	good, _ := SignLogin(priv, LoginRequest{Agent: "finance-agent", KeyID: "0123456789abcdef", TimeMs: 1, Nonce: "aaaaaaaaaaaaaaaa", Scopes: []string{"files:read_*"}, Aud: []string{"laptop"}, TTLSeconds: 60})
+	f.Add(good)
+	f.Add([]byte(`{"request":"e30=","signature":""}`))
+	f.Add([]byte(`{"request":"","signature":"AAAA"}`))
+	f.Add([]byte(`[]`))
+	extra := base64.StdEncoding.EncodeToString([]byte(`{"agent":"a","key_id":"0123456789abcdef","time_ms":1,"nonce":"aaaaaaaaaaaaaaaa","extra":1}`))
+	f.Add([]byte(`{"request":"` + extra + `","signature":"` + base64.StdEncoding.EncodeToString(make([]byte, 64)) + `"}`))
+	f.Fuzz(func(t *testing.T, body []byte) {
+		var l Login
+		if json.Unmarshal(body, &l) != nil {
+			return
+		}
+		req, signed, sig, err := l.Open()
+		if err != nil {
+			return
+		}
+		if len(sig) != ed25519.SignatureSize || !bytes.HasPrefix(signed, []byte(loginDomain)) {
+			t.Fatalf("an opened login with a %d-byte signature, signed bytes %q", len(sig), signed)
+		}
+		// What the agent signed is what was read: no field was added by the reader.
+		raw := signed[len(loginDomain):]
+		var back LoginRequest
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&back) != nil || !reflect.DeepEqual(back, req) {
+			t.Fatalf("the request read is not the request signed: %q", raw)
+		}
+		if req.Check() == nil {
+			if ttl := req.TTL(); ttl <= 0 || ttl > MaxTTL {
+				t.Fatalf("a request that checks has a lifetime of %v", ttl)
+			}
+			if len(req.Scopes) > maxScopes || len(req.Aud) > maxAud {
+				t.Fatalf("a request that checks asks for too much: %+v", req)
+			}
 		}
 	})
 }

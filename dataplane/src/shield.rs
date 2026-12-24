@@ -795,6 +795,97 @@ mod tests {
         Shield::new(fake.clone(), &settings(2, 0))
     }
 
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+        fn text(&mut self, n: usize) -> String {
+            let pool = [
+                'a', 'A', 'l', 'o', 'w', ' ', '\0', '=', '+', '/', '-', '_', 'Z', '9', '\u{202e}',
+                'é',
+            ];
+            (0..self.below(n))
+                .map(|_| pool[self.below(pool.len())])
+                .collect()
+        }
+    }
+
+    fn rounds() -> usize {
+        std::env::var("VEIL_FUZZ_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3000)
+    }
+
+    #[test]
+    fn fuzz_base64_is_canonical_and_never_panics() {
+        let mut rng = Rng(7);
+        for _ in 0..rounds() {
+            let data: Vec<u8> = (0..rng.below(40)).map(|_| rng.next() as u8).collect();
+            assert_eq!(b64_decode(&b64_encode(&data)).as_deref(), Some(&data[..]));
+            // Whatever text decodes, decodes from exactly one spelling of it: one
+            // character of a real encoding changed, as well as plain noise.
+            let mut near: Vec<char> = b64_encode(&data).chars().collect();
+            if !near.is_empty() {
+                let at = near.len() - 1 - rng.below(near.len().min(3));
+                near[at] = ['A', 'B', 'Q', 'f', '/', '+', '='][rng.below(7)];
+                let near: String = near.into_iter().collect();
+                if let Some(bytes) = b64_decode(&near) {
+                    assert_eq!(b64_encode(&bytes), near, "{near:?}");
+                }
+            }
+            let text = rng.text(24);
+            if let Some(bytes) = b64_decode(&text) {
+                assert_eq!(
+                    b64_encode(&bytes),
+                    text,
+                    "{text:?} decoded from a spelling that is not the canonical one"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_only_an_exact_allow_lets_a_call_through_and_only_an_outage_is_unchecked() {
+        let mut rng = Rng(11);
+        for _ in 0..rounds() {
+            let decision = match rng.below(4) {
+                0 => "allow".to_string(),
+                1 => [
+                    "deny", "ask", "ALLOW", "allow ", " allow", "allow\0", "", "approved",
+                ][rng.below(8)]
+                .to_string(),
+                _ => rng.text(8),
+            };
+            let reply = match rng.below(5) {
+                0 => Err(unreachable("down")),
+                1 => Err(refused("no")),
+                _ => answer(&decision, &rng.text(6)),
+            };
+            let outage = matches!(reply, Err(Failure::Unreachable(_)));
+            let refusal = matches!(reply, Err(Failure::Refused(_)));
+            let exact = matches!(&reply, Ok(a) if a.decision == "allow");
+            let fake = Arc::new(Fake::default());
+            fake.answers.lock().unwrap().push(reply);
+            let verdict = shield(&fake).decide(None, "s", "t", &json!({}));
+            match verdict {
+                Verdict::Allow(_) => assert!(exact, "{decision:?} let a call through"),
+                Verdict::Unchecked(_) => assert!(outage, "{decision:?} left a call unchecked"),
+                Verdict::Deny(_) | Verdict::Held(_) => assert!(!exact && !outage, "{decision:?}"),
+            }
+            if refusal {
+                assert!(matches!(verdict, Verdict::Deny(_)));
+            }
+        }
+    }
+
     #[test]
     fn base64_round_trips_and_refuses_what_is_not_base64() {
         for (plain, coded) in [

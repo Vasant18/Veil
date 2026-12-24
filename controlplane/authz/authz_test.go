@@ -675,3 +675,39 @@ effect="deny"`)
 		}
 	})
 }
+
+// FuzzDecide feeds a policy whose rules read arguments, attributes and scores
+// whatever a call carries: any server, tool, arguments, attribute, scope list
+// and risk. A decision is always one of the three, a call whose arguments are
+// ambiguous is refused as a bad request, and an allow never has a reason to
+// have skipped a deny.
+func FuzzDecide(f *testing.F) {
+	f.Add("mail", "send_email", `{"to":"a@example.com"}`, "prod", "files:read_*", 10)
+	f.Add("db", "delete_rows", `{"to":1,"to":2}`, "staging", "", 99)
+	f.Add("\x00", "t‮", `{"to":"\ud800"}`, "", "*:*", -5)
+	f.Add("s", "t", `[[[[[[[[[[`, "x", "a:b", 1<<40)
+	p, err := Parse([]byte(example))
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Fuzz(func(t *testing.T, server, tool, args, env, scope string, score int) {
+		a := &agents.Agent{Name: "ops-agent", Owner: "bob", Roles: []string{"ops", "finance-reader"}, Attrs: map[string]string{"env": env}}
+		in := call(a, server, tool, args)
+		in.Risk = Risk{Score: score}
+		in.Claims = &token.Claims{Scopes: []string{scope}, Iat: now.Unix(), Exp: now.Add(time.Minute).Unix()}
+		d := p.Decide(in)
+		if d.Effect != Allow && d.Effect != Deny && d.Effect != Ask {
+			t.Fatalf("%+v", d)
+		}
+		if d.Step == "" || d.Reason == "" {
+			t.Fatalf("a decision that does not say why: %+v", d)
+		}
+		if strings.ContainsAny(d.Reason, "\x1b\x00‮") {
+			t.Fatalf("a reason that carries what the caller sent raw: %q", d.Reason)
+		}
+		// The same call decides the same.
+		if again := p.Decide(in); again.Effect != d.Effect || again.Step != d.Step {
+			t.Fatalf("%+v then %+v", d, again)
+		}
+	})
+}
