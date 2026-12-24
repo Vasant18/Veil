@@ -16,7 +16,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/Vasant18/veil/assistant"
 	"github.com/Vasant18/wayne/llm"
@@ -25,14 +24,22 @@ import (
 )
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout, nil); err != nil {
-		fmt.Fprintln(os.Stderr, "veil-assistant:", err)
+	if err := run(os.Args[1:], os.Stdout, os.Stderr, nil); err != nil {
+		fmt.Fprintln(assistant.CleanWriter(os.Stderr), "veil-assistant:", assistant.Text(err.Error()))
 		os.Exit(1)
 	}
 }
 
 // run takes a model for tests; nil builds the real one from the environment.
-func run(args []string, out io.Writer, model llm.Model) error {
+// Everything it writes, to either stream, goes through the cleaner: what a
+// model or a control plane said is not trusted with a terminal.
+func run(args []string, out, errOut io.Writer, model llm.Model) (err error) {
+	out, errOut = assistant.CleanWriter(out), assistant.CleanWriter(errOut)
+	defer func() {
+		if err != nil {
+			err = errors.New(assistant.Text(err.Error()))
+		}
+	}()
 	if len(args) == 0 || args[0] != "draft" {
 		return errors.New(`usage: veil-assistant draft [-since 24h] "what the policy should do"`)
 	}
@@ -67,7 +74,7 @@ func run(args []string, out io.Writer, model llm.Model) error {
 	a := &assistant.Assistant{
 		Model:  model,
 		Plane:  &assistant.Client{Base: base, Token: token, Since: *since},
-		Logger: func(f string, args ...any) { fmt.Fprintf(os.Stderr, f+"\n", args...) },
+		Logger: func(f string, args ...any) { fmt.Fprintf(errOut, f+"\n", args...) },
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -80,42 +87,29 @@ func run(args []string, out io.Writer, model llm.Model) error {
 }
 
 func print(out io.Writer, d *assistant.Draft) {
-	fmt.Fprintf(out, "Draft policy (version %d, %s), stored and not active:\n\n%s\n", d.Stored.Version, d.Stored.Hash, clean(d.Policy))
-	fmt.Fprintf(out, "What it does:\n%s\n", clean(d.Explanation))
+	fmt.Fprintf(out, "Draft policy (version %d, %s), stored and not active:\n\n%s\n", d.Stored.Version, d.Stored.Hash, assistant.Text(d.Policy))
+	fmt.Fprintf(out, "What it does:\n%s\n", assistant.Text(d.Explanation))
 	if len(d.Assumptions) > 0 {
 		fmt.Fprintln(out, "What the model assumed:")
 		for _, a := range d.Assumptions {
-			fmt.Fprintf(out, "  - %s\n", clean(a))
+			fmt.Fprintf(out, "  - %s\n", assistant.Clean(a))
 		}
 		fmt.Fprintln(out)
 	}
 	if len(d.Warnings) > 0 {
 		fmt.Fprintln(out, "Look twice at:")
 		for _, w := range d.Warnings {
-			fmt.Fprintf(out, "  - %s\n", clean(w))
+			fmt.Fprintf(out, "  - %s\n", assistant.Clean(w))
 		}
 		fmt.Fprintln(out)
 	}
 	r := d.Report
 	fmt.Fprintf(out, "Against %d decisions already logged: %d would change.\n", r.Checked, r.Checked-r.Unchanged)
 	for k, n := range r.Transitions {
-		fmt.Fprintf(out, "  %d  %s\n", n, clean(k))
+		fmt.Fprintf(out, "  %d  %s\n", n, assistant.Clean(k))
 	}
 	for _, u := range r.Unchecked {
-		fmt.Fprintf(out, "  not replayed: %s\n", clean(u))
+		fmt.Fprintf(out, "  not replayed: %s\n", assistant.Clean(u))
 	}
 	fmt.Fprintf(out, "\nRead it, then: veilctl authz activate %d\n", d.Stored.Version)
-}
-
-// clean keeps what a model or a control plane sent from writing to the terminal.
-func clean(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' {
-			return r
-		}
-		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
-			return '?'
-		}
-		return r
-	}, s)
 }

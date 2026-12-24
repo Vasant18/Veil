@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -139,6 +140,75 @@ func TestADraftThatDoesNotCompileGoesBackWithTheErrorsAtMostTwice(t *testing.T) 
 	_ = ts
 }
 
+func TestWhatTheModelWroteIsNotGivenBackToItOrLoggedWithControlCharacters(t *testing.T) {
+	c, _ := plane(t)
+	// TOML escapes, so the policy parses and its words carry the characters.
+	evil := "\\u001b[2J\\u202e\\u2066\\u0007"
+	bad := "[[rule]]\nname = \"ok\"\nwhen = \"true &&" + evil + "\"\neffect = \"deny\"\n"
+	withEscapes := good + "\n[[rule]]\nname = \"look\"\nwhen = \"call.tool == '" + evil + "'\"\neffect = \"ask\"\n"
+	m := scripted.New(answerWith(bad), scripted.Say("not json "+evil), answerWith(withEscapes, "an assumption \x1b[2J"))
+	var logged []string
+	a := &Assistant{Model: m, Plane: c, Logger: func(f string, args ...any) { logged = append(logged, fmt.Sprintf(f, args...)) }}
+	d, err := a.Draft(context.Background(), "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	for _, r := range m.Requests() {
+		for _, msg := range r.Messages[1:] {
+			if msg.Role == llm.RoleUser {
+				seen = append(seen, msg.Text())
+			}
+		}
+	}
+	if len(seen) == 0 || len(logged) == 0 {
+		t.Fatalf("%d messages back, %d lines logged", len(seen), len(logged))
+	}
+	bare := func(s string) bool {
+		return strings.IndexFunc(s, func(r rune) bool { return r != '\n' && r != '\t' && unsafe(r) }) >= 0
+	}
+	for _, text := range append(append(seen, logged...), d.Explanation, strings.Join(d.Warnings, "\n")) {
+		if bare(text) {
+			t.Errorf("a control character was passed on: %q", text)
+		}
+	}
+	if !strings.Contains(d.Explanation, "look asks a person about") {
+		t.Errorf("%s", d.Explanation)
+	}
+	// The same through every error a draft can end in.
+	for name, turns := range map[string][]scripted.Turn{
+		"no draft passed": {answerWith(bad), answerWith(bad), answerWith(bad)},
+		"a model failure": {scripted.Fail(errors.New("boom \x1b[2J\u202e"))},
+	} {
+		_, err := (&Assistant{Model: scripted.New(turns...), Plane: c}).Draft(context.Background(), "x")
+		if err == nil || bare(err.Error()) {
+			t.Errorf("%s: %q", name, err)
+		}
+	}
+	if _, _, err := check("{\"policy\": " + fmt.Sprintf("%q", bad) + "}"); err == nil || bare(err.Error()) {
+		t.Errorf("%q", err)
+	}
+}
+
+func TestEverythingWrittenToACleanWriterIsCleanedWhereverItIsCut(t *testing.T) {
+	in := "ok \x1b[2J\u202e\u2066\u200b line\nnext\tcol \u00e9\u65e5\u672c\r"
+	for cut := 0; cut <= len(in); cut++ {
+		var out strings.Builder
+		w := CleanWriter(&out)
+		w.Write([]byte(in[:cut]))
+		w.Write([]byte(in[cut:]))
+		if got, want := out.String(), Text(in); got != want {
+			t.Fatalf("cut at %d: %q, want %q", cut, got, want)
+		}
+	}
+	if got := Text(in); strings.ContainsAny(got, "\x1b\u202e\u2066\u200b\r") || !strings.Contains(got, "\u00e9\u65e5\u672c") || !strings.Contains(got, "line\nnext\tcol") {
+		t.Errorf("%q", got)
+	}
+	if got := Clean("a\nb\tc"); got != "a?b?c" {
+		t.Errorf("%q", got)
+	}
+}
+
 func TestAReplyThatStepsOutsideTheFormatIsRefused(t *testing.T) {
 	for name, text := range map[string]string{
 		"an extra field": `{"policy": "anonymous = \"deny\"\n", "assumptions": [], "activate": true}`,
@@ -226,6 +296,78 @@ effect = "allow"
 	if w := Warnings(empty); len(w) != 1 || !strings.Contains(w[0], "grants nothing") {
 		t.Errorf("%v", w)
 	}
+}
+
+// The permissions a policy can name, in the spellings that are wide, and in
+// those that are not. What counts as wide is asked of authz's own matcher.
+func TestWidePermissionsAreFlaggedWhateverTheirSpelling(t *testing.T) {
+	for _, g := range []string{"*:*", "**:**", "*:**", "**:*", "files:*", "files:**", "files:***", "*:read", "**:read",
+		"s*:*", "s*:read", "*s:read", "*s*:read", "files:*x", "files:*_file", "*:*x*", "a*b*:c", "a**b:c", "srv:*"} {
+		if wide(g) == "" {
+			t.Errorf("%s is not flagged", g)
+		}
+	}
+	for _, g := range []string{"files:read_file", "db:query", "files:read_*", "files:r*d", "files:read*file", "mail:send_email", "a.b-c:d_e", "x:y"} {
+		if w := wide(g); w != "" {
+			t.Errorf("%s is flagged: %s", g, w)
+		}
+	}
+	// Under ask it is said as a different thing.
+	p, err := authz.Parse([]byte(`anonymous = "deny"
+
+[[role]]
+name = "r"
+allow = ["files:**"]
+ask = ["s*:*", "mail:send_email"]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := strings.Join(Warnings(p), "\n")
+	for _, want := range []string{"role r may files:**", "role r may ask a person to approve s*:*"} {
+		if !strings.Contains(w, want) {
+			t.Errorf("no %q in\n%s", want, w)
+		}
+	}
+	if strings.Contains(w, "mail:send_email") {
+		t.Errorf("a narrow ask was flagged:\n%s", w)
+	}
+}
+
+// The explainer must not disagree with enforcement: a permission that the
+// matcher says matches two names no policy could have written for is flagged,
+// whatever its text, and one whose stars sit where they reach other servers
+// or tools is flagged too.
+func FuzzWideAgreesWithTheMatcher(f *testing.F) {
+	for _, s := range []string{"*:*", "files:read_*", "s*:*", "**:**", "a:b", "*s:r", "x*y:z*", "files:**"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, perm string) {
+		pm, ok := authz.ParsePermission(perm)
+		if !ok {
+			return
+		}
+		flagged := wide(perm) != ""
+		tool := strings.ReplaceAll(pm.Tool, "*", "")
+		server := strings.ReplaceAll(pm.Server, "*", "")
+		if pm.Matches("zz-probe-one", tool) && pm.Matches("qq-probe-two", tool) && pm.Matches("x", tool) && !flagged {
+			t.Errorf("%q matches any server and is not flagged", perm)
+		}
+		if pm.Matches(server, "zz-probe-one") && pm.Matches(server, "qq-probe-two") && pm.Matches(server, "x") && !flagged {
+			t.Errorf("%q matches any tool and is not flagged", perm)
+		}
+		if strings.Contains(pm.Server, "*") && !flagged {
+			t.Errorf("%q has a star in its server and is not flagged", perm)
+		}
+		if strings.HasPrefix(pm.Tool, "*") && !flagged {
+			t.Errorf("%q starts its tool with a star and is not flagged", perm)
+		}
+		// A permission that is flagged for its words is wide for real: it
+		// matches something with a name it never spelled out.
+		if flagged && !strings.Contains(perm, "*") {
+			t.Errorf("%q has no star and is flagged", perm)
+		}
+	})
 }
 
 func TestTheStoredNoteIsOneCleanLine(t *testing.T) {

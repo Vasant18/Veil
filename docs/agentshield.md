@@ -487,6 +487,20 @@ assumed listed separately. Code then does everything that matters:
 4. Store it as an inactive version. An admin activates it with `veilctl
    authz activate N`. The model cannot activate anything.
 
+Wide grants are flagged from what the compiled permission matches, asked of
+the same matcher that enforces it with names no real server or tool has: a star
+in the server part, a tool part that is nothing but stars or starts with one,
+and any permission that matches those probes, however it is spelled (`**:**`,
+`s*:*`, `files:**`, `*:*x*`). A wide pattern under `ask` is a separate
+warning. The explanation is read from the compiled policy, never from the
+model's description of it; what the model said it assumed is listed apart.
+
+Everything the assistant prints or logs, on either stream, and every error it
+returns or sends back to the model, passes a cleaner that replaces control
+characters (escape sequences among them), bidirectional overrides and other
+invisible format characters. The CEL and TOML error messages quote the model's
+own text, so they need it.
+
 The model only proposes text. The control plane's checks and a person decide.
 Tests use WAYNE's scripted model. A real model key is read only from
 `VEIL_ASSISTANT_ANTHROPIC_KEY`.

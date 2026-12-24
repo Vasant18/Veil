@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode"
 
 	"github.com/Vasant18/veil/controlplane/authz"
 	"github.com/Vasant18/wayne/llm"
@@ -106,14 +105,14 @@ func (a *Assistant) Draft(ctx context.Context, request string) (*Draft, error) {
 	for n = 1; n <= Retries+1; n++ {
 		resp, err := a.Model.Generate(ctx, llm.Request{System: system, Messages: msgs, MaxTokens: 4000})
 		if err != nil {
-			return nil, fmt.Errorf("the model failed: %w", err)
+			return nil, errors.New("the model failed: " + Text(err.Error()))
 		}
 		text := resp.Message.Text()
 		out, pol, last = check(text)
 		if last == nil {
 			break
 		}
-		a.logf("draft %d did not pass: %v", n, last)
+		a.logf("draft %d did not pass: %v", n, Text(last.Error()))
 		msgs = append(msgs, resp.Message, llm.UserText("That did not pass:\n"+last.Error()+"\nReply again with a corrected JSON object."))
 	}
 	if last != nil {
@@ -134,7 +133,7 @@ func (a *Assistant) Draft(ctx context.Context, request string) (*Draft, error) {
 	return &Draft{
 		Policy:      out.Policy,
 		Assumptions: out.Assumptions,
-		Explanation: Explain(pol),
+		Explanation: Text(Explain(pol)),
 		Warnings:    Warnings(pol),
 		Report:      rep,
 		Stored:      st,
@@ -156,6 +155,16 @@ type reply struct {
 // check reads one model turn: it must be the JSON object asked for, holding a
 // policy that compiles.
 func check(text string) (reply, *authz.Policy, error) {
+	r, p, err := read(text)
+	if err != nil {
+		// What the model wrote is in these errors, and they go to the person and
+		// back to the model: neither gets its control characters.
+		return r, nil, errors.New(Text(err.Error()))
+	}
+	return r, p, nil
+}
+
+func read(text string) (reply, *authz.Policy, error) {
 	var r reply
 	body := strings.TrimSpace(text)
 	if strings.HasPrefix(body, "```") {
@@ -184,13 +193,7 @@ func check(text string) (reply, *authz.Policy, error) {
 // noteFor is what the stored version says about where it came from: the
 // request, one line, with anything that is not printable text taken out.
 func noteFor(request string) string {
-	line := strings.Map(func(r rune) rune {
-		if unicode.IsPrint(r) && !unicode.In(r, unicode.Cf) {
-			return r
-		}
-		return ' '
-	}, request)
-	line = strings.Join(strings.Fields(line), " ")
+	line := strings.Join(strings.Fields(Clean(request)), " ")
 	if len(line) > 200 {
 		line = line[:200]
 	}
