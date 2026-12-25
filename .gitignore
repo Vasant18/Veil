@@ -7,3 +7,5 @@
 /controlplane/veilctl
 *.db
 /dist
+go.work
+go.work.sum

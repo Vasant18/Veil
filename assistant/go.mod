@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/Vasant18/veil/controlplane v0.0.0
-	github.com/Vasant18/wayne v0.0.0
+	github.com/Vasant18/wayne v0.1.0
 	github.com/anthropics/anthropic-sdk-go v1.84.0
 )
 
@@ -46,9 +46,5 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 	modernc.org/sqlite v1.64.0 // indirect
 )
-
-// The assistant drives WAYNE and reads the control plane's policy package,
-// both cloned next to it.
-replace github.com/Vasant18/wayne => ../../wayne
 
 replace github.com/Vasant18/veil/controlplane => ../controlplane

@@ -10,10 +10,6 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-if [ ! -d "$root/../wayne" ]; then
-	echo "e2e-agentshield.sh: WAYNE must be cloned next to this repository, at $root/../wayne" >&2
-	exit 1
-fi
 work=$(mktemp -d)
 cp_port=17920
 busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
