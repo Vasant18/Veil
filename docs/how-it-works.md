@@ -1,6 +1,8 @@
-# How Veil works
+# How VEIL works
 
-The detail behind the [README](../README.md): every failure and what Veil does about it, the configuration, the classifier, the control plane, hardening and the attack suite.
+The detail behind the [README](../README.md): what happens to a request and a tool call, every failure and what VEIL does about it, the classifier, the control plane, hardening and the attack suite. For running it see [deploy](deploy.md), [configure](configure.md) and [operate](operate.md); for agent identity, [AgentShield](agentshield.md).
+
+![A model call, its answer, a tool call and a tool result, in the order each is checked](diagrams/veil-request.png)
 
 ## What can go wrong, and what VEIL does
 
@@ -110,7 +112,7 @@ cargo build --release -p veil
 target/release/veil                          # 127.0.0.1:8787 → api.anthropic.com, enforce, audit to stdout
 ANTHROPIC_BASE_URL=http://127.0.0.1:8787 wayne "explain this repo"
 
-cp veil.example.toml veil.toml               # routes for Claude, OpenAI and Ollama, monitor mode
+cp examples/veil.toml veil.toml             # routes for Claude, OpenAI and Ollama, monitor mode
 target/release/veil -c veil.toml --check     # what it would do
 target/release/veil -c veil.toml
 ```
@@ -164,9 +166,9 @@ default = "allow"         # when no rule matches
 
 [[mcp.rules]]
 name = "writes stay in the repo"
-when = 'tool == "write_file" && (!args.path.startsWith("/Users/me/repo/") || args.path.contains(".."))'
+when = 'tool == "write_file" && (!args.path.startsWith("/home/me/repo/") || args.path.contains(".."))'
 action = "deny"           # deny, allow or log
-# A prefix on a raw path is not containment: /Users/me/repo/../.ssh starts
+# A prefix on a raw path is not containment: /home/me/repo/../.ssh starts
 # with it too, hence the "..".
 
 # An HTTP MCP server: point the agent at http://127.0.0.1:8787/mcp/github
@@ -375,7 +377,7 @@ token travels in the `Veil-Agent-Token` header (HTTP) or is made by the wrap
 (`veil mcp wrap --agent NAME --agent-key FILE`), and VEIL removes it before
 anything goes upstream.
 
-![An agent logs in, and a call is decided with the token](diagrams/agentshield-login.svg)
+![The control plane: agent identity, tokens, the decision engine, approvals and the log](diagrams/veil-control.png)
 
 For each tool call the data plane asks the control plane, which decides in a
 fixed order: a deny rule, then what the token's scopes and the agent's roles
@@ -387,7 +389,7 @@ those exact arguments, once. Every decision is written to a hash-chained log
 with signed checkpoints, and `veilctl decisions verify` checks it against issuer
 keys and a last checkpoint pinned on the operator's machine.
 
-![The decision order, and an ask held for a person](diagrams/agentshield-decision.svg)
+![The decision order, and an ask held for a person](diagrams/veil-decision.png)
 
 If the control plane cannot be reached `fail` decides (`closed` by default).
 Anything it answers that is not an allow is never forwarded, whatever `fail`

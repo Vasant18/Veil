@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1656" height="950" viewBox="4 50 1656 950" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<rect x="4" y="50" width="1656" height="950" fill="#1e1e1e"/>
+<rect x="40" y="100" width="1295" height="167" rx="2" fill="#2b2620" stroke="#e8761a" stroke-width="1.6"/>
+<rect x="40" y="86" width="238.7890625" height="28" fill="#ff8a1f"/>
+<text x="51" y="105" font-size="14" font-weight="600" fill="#1e1e1e">A model call: agent to model API</text>
+<rect x="40" y="337" width="1295" height="167" rx="2" fill="#1d2929" stroke="#22a6a6" stroke-width="1.6"/>
+<rect x="40" y="323" width="183.06640625" height="28" fill="#2bb8b8"/>
+<text x="51" y="342" font-size="14" font-weight="600" fill="#0d2020">The answer comes back</text>
+<rect x="40" y="574" width="1295" height="167" rx="2" fill="#2a2336" stroke="#7a5ad0" stroke-width="1.6"/>
+<rect x="40" y="560" width="232.0703125" height="28" fill="#7a5ad0"/>
+<text x="51" y="579" font-size="14" font-weight="600" fill="#f4f0ff">A tool call: agent to MCP server</text>
+<rect x="40" y="811" width="1295" height="167" rx="2" fill="#1f262e" stroke="#3d8bd6" stroke-width="1.6"/>
+<rect x="40" y="797" width="212.0859375" height="28" fill="#4da3f0"/>
+<text x="51" y="816" font-size="14" font-weight="600" fill="#10202e">A tool result: server to agent</text>
+<text x="1394" y="118" font-size="14" fill="#a3a3aa">Held for every message</text>
+<rect x="1390" y="130" width="250" height="160" fill="#181818" stroke="#4a4a4e" stroke-width="1.2"/>
+<rect x="1400" y="142" width="230" height="31" rx="5" fill="#1f1f20" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1412" y="162" font-size="13" fill="#ececec">unchecked means not sent</text>
+<rect x="1400" y="179" width="230" height="31" rx="5" fill="#1f1f20" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1412" y="199" font-size="13" fill="#ececec">monitor decides, never blocks</text>
+<rect x="1400" y="216" width="230" height="31" rx="5" fill="#1f1f20" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1412" y="236" font-size="13" fill="#ececec">every call is audited</text>
+<rect x="1400" y="253" width="230" height="31" rx="5" fill="#1f1f20" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1412" y="273" font-size="13" fill="#ececec">fail closed by default</text>
+<rect x="70" y="134" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="84" y="162.0" font-size="15" font-weight="600" fill="#ececec">Read the request</text>
+<text x="84" y="186.0" font-size="12" fill="#a3a3aa">parsed as JSON, every part</text>
+<text x="84" y="202.0" font-size="12" fill="#a3a3aa">labelled; too big or broken</text>
+<text x="84" y="218.0" font-size="12" fill="#a3a3aa">is refused</text>
+<rect x="325" y="134" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="339" y="162.0" font-size="15" font-weight="600" fill="#ececec">Model and limits</text>
+<text x="339" y="186.0" font-size="12" fill="#a3a3aa">only allowed models;</text>
+<text x="339" y="202.0" font-size="12" fill="#a3a3aa">per-key request and</text>
+<text x="339" y="218.0" font-size="12" fill="#a3a3aa">token limits</text>
+<rect x="580" y="134" width="215" height="99" rx="7" fill="#2d2418" stroke="#e8761a" stroke-width="2"/>
+<text x="594" y="162.0" font-size="15" font-weight="600" fill="#ececec">Find secrets and data</text>
+<text x="594" y="186.0" font-size="12" fill="#a3a3aa">keys, cards, IDs, high-</text>
+<text x="594" y="202.0" font-size="12" fill="#a3a3aa">entropy strings: redact</text>
+<text x="594" y="218.0" font-size="12" fill="#a3a3aa">or log, by policy</text>
+<rect x="835" y="134" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="849" y="162.0" font-size="15" font-weight="600" fill="#ececec">Scan for injection</text>
+<text x="849" y="186.0" font-size="12" fill="#a3a3aa">known phrases, hidden</text>
+<text x="849" y="202.0" font-size="12" fill="#a3a3aa">text, optional classifier</text>
+<rect x="1090" y="134" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1104" y="162.0" font-size="15" font-weight="600" fill="#ececec">Forward</text>
+<text x="1104" y="186.0" font-size="12" fill="#a3a3aa">enforce: the scanned request</text>
+<text x="1104" y="202.0" font-size="12" fill="#a3a3aa">goes on; monitor: unchanged,</text>
+<text x="1104" y="218.0" font-size="12" fill="#a3a3aa">what it would do is logged</text>
+<rect x="1090" y="371" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1104" y="399.0" font-size="15" font-weight="600" fill="#ececec">Watch the answer</text>
+<text x="1104" y="423.0" font-size="12" fill="#a3a3aa">streamed as it arrives;</text>
+<text x="1104" y="439.0" font-size="12" fill="#a3a3aa">model, tokens and tool</text>
+<text x="1104" y="455.0" font-size="12" fill="#a3a3aa">calls are counted</text>
+<rect x="835" y="371" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="849" y="399.0" font-size="15" font-weight="600" fill="#ececec">Settle the budget</text>
+<text x="849" y="423.0" font-size="12" fill="#a3a3aa">tokens the answer reports</text>
+<text x="849" y="439.0" font-size="12" fill="#a3a3aa">are charged to the key</text>
+<rect x="580" y="371" width="215" height="99" rx="7" fill="#2d2418" stroke="#e8761a" stroke-width="2"/>
+<text x="594" y="399.0" font-size="15" font-weight="600" fill="#ececec">Redact as it streams</text>
+<text x="594" y="423.0" font-size="12" fill="#a3a3aa">holds the last 64 characters,</text>
+<text x="594" y="439.0" font-size="12" fill="#a3a3aa">so a key is cut before</text>
+<text x="594" y="455.0" font-size="12" fill="#a3a3aa">it leaves</text>
+<rect x="325" y="371" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="339" y="399.0" font-size="15" font-weight="600" fill="#ececec">Write the audit line</text>
+<text x="339" y="423.0" font-size="12" fill="#a3a3aa">one JSON record per call;</text>
+<text x="339" y="439.0" font-size="12" fill="#a3a3aa">findings are kinds and</text>
+<text x="339" y="455.0" font-size="12" fill="#a3a3aa">counts, never values</text>
+<rect x="70" y="371" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="84" y="399.0" font-size="15" font-weight="600" fill="#ececec">Agent</text>
+<text x="84" y="423.0" font-size="12" fill="#a3a3aa">gets the answer as it was</text>
+<text x="84" y="439.0" font-size="12" fill="#a3a3aa">written, minus what was cut</text>
+<rect x="70" y="608" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="84" y="636.0" font-size="15" font-weight="600" fill="#ececec">CEL rules</text>
+<text x="84" y="660.0" font-size="12" fill="#a3a3aa">first deny or allow wins;</text>
+<text x="84" y="676.0" font-size="12" fill="#a3a3aa">a rule that fails to run</text>
+<text x="84" y="692.0" font-size="12" fill="#a3a3aa">denies</text>
+<rect x="325" y="608" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="339" y="636.0" font-size="15" font-weight="600" fill="#ececec">Pinned tool?</text>
+<text x="339" y="660.0" font-size="12" fill="#a3a3aa">a new or changed tool</text>
+<text x="339" y="676.0" font-size="12" fill="#a3a3aa">waits for approval</text>
+<rect x="580" y="608" width="215" height="99" rx="7" fill="#2d2418" stroke="#e8761a" stroke-width="2"/>
+<text x="594" y="636.0" font-size="15" font-weight="600" fill="#ececec">AgentShield</text>
+<text x="594" y="660.0" font-size="12" fill="#a3a3aa">the control plane decides:</text>
+<text x="594" y="676.0" font-size="12" fill="#a3a3aa">allow, deny or ask a</text>
+<text x="594" y="692.0" font-size="12" fill="#a3a3aa">person</text>
+<rect x="835" y="608" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="849" y="636.0" font-size="15" font-weight="600" fill="#ececec">Scan the arguments</text>
+<text x="849" y="660.0" font-size="12" fill="#a3a3aa">secrets are redacted</text>
+<text x="849" y="676.0" font-size="12" fill="#a3a3aa">before a third-party</text>
+<text x="849" y="692.0" font-size="12" fill="#a3a3aa">server sees them</text>
+<rect x="1090" y="608" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1104" y="636.0" font-size="15" font-weight="600" fill="#ececec">MCP server</text>
+<text x="1104" y="660.0" font-size="12" fill="#a3a3aa">gets only what was</text>
+<text x="1104" y="676.0" font-size="12" fill="#a3a3aa">allowed and scanned</text>
+<rect x="1090" y="845" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1104" y="873.0" font-size="15" font-weight="600" fill="#ececec">Strip hidden text</text>
+<text x="1104" y="897.0" font-size="12" fill="#a3a3aa">zero-width, bidi and tag</text>
+<text x="1104" y="913.0" font-size="12" fill="#a3a3aa">characters removed</text>
+<rect x="835" y="845" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="849" y="873.0" font-size="15" font-weight="600" fill="#ececec">Scan the result</text>
+<text x="849" y="897.0" font-size="12" fill="#a3a3aa">secrets and injection</text>
+<text x="849" y="913.0" font-size="12" fill="#a3a3aa">phrases found; secrets</text>
+<text x="849" y="929.0" font-size="12" fill="#a3a3aa">redacted</text>
+<rect x="580" y="845" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="594" y="873.0" font-size="15" font-weight="600" fill="#ececec">Write the audit line</text>
+<text x="594" y="897.0" font-size="12" fill="#a3a3aa">what was found and what</text>
+<text x="594" y="913.0" font-size="12" fill="#a3a3aa">was done, never the values</text>
+<rect x="325" y="845" width="215" height="99" rx="7" fill="#2d2418" stroke="#e8761a" stroke-width="2"/>
+<text x="339" y="873.0" font-size="15" font-weight="600" fill="#ececec">Check the tool list</text>
+<text x="339" y="897.0" font-size="12" fill="#a3a3aa">a changed tool description</text>
+<text x="339" y="913.0" font-size="12" fill="#a3a3aa">never reaches the model</text>
+<rect x="70" y="845" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="84" y="873.0" font-size="15" font-weight="600" fill="#ececec">Agent</text>
+<text x="84" y="897.0" font-size="12" fill="#a3a3aa">reads only what passed</text>
+<path d="M285,183.5 L325,183.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M325.0,183.5 L316.0,187.6 L316.0,179.4 Z" fill="#9a9aa0"/>
+<path d="M540,183.5 L580,183.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M580.0,183.5 L571.0,187.6 L571.0,179.4 Z" fill="#9a9aa0"/>
+<path d="M795,183.5 L835,183.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M835.0,183.5 L826.0,187.6 L826.0,179.4 Z" fill="#9a9aa0"/>
+<path d="M1050,183.5 L1090,183.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1090.0,183.5 L1081.0,187.6 L1081.0,179.4 Z" fill="#9a9aa0"/>
+<path d="M1090,420.5 L1050,420.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1050.0,420.5 L1059.0,416.4 L1059.0,424.6 Z" fill="#9a9aa0"/>
+<path d="M835,420.5 L795,420.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M795.0,420.5 L804.0,416.4 L804.0,424.6 Z" fill="#9a9aa0"/>
+<path d="M580,420.5 L540,420.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M540.0,420.5 L549.0,416.4 L549.0,424.6 Z" fill="#9a9aa0"/>
+<path d="M325,420.5 L285,420.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M285.0,420.5 L294.0,416.4 L294.0,424.6 Z" fill="#9a9aa0"/>
+<path d="M1197.5,233 L1197.5,371" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1197.5,371.0 L1193.5,362.0 L1201.5,362.0 Z" fill="#9a9aa0"/>
+<path d="M285,657.5 L325,657.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M325.0,657.5 L316.0,661.5 L316.0,653.5 Z" fill="#9a9aa0"/>
+<path d="M540,657.5 L580,657.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M580.0,657.5 L571.0,661.5 L571.0,653.5 Z" fill="#9a9aa0"/>
+<path d="M795,657.5 L835,657.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M835.0,657.5 L826.0,661.5 L826.0,653.5 Z" fill="#9a9aa0"/>
+<path d="M1050,657.5 L1090,657.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1090.0,657.5 L1081.0,661.5 L1081.0,653.5 Z" fill="#9a9aa0"/>
+<path d="M1090,894.5 L1050,894.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1050.0,894.5 L1059.0,890.5 L1059.0,898.5 Z" fill="#9a9aa0"/>
+<path d="M835,894.5 L795,894.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M795.0,894.5 L804.0,890.5 L804.0,898.5 Z" fill="#9a9aa0"/>
+<path d="M580,894.5 L540,894.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M540.0,894.5 L549.0,890.5 L549.0,898.5 Z" fill="#9a9aa0"/>
+<path d="M325,894.5 L285,894.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M285.0,894.5 L294.0,890.5 L294.0,898.5 Z" fill="#9a9aa0"/>
+<path d="M1197.5,707 L1197.5,845" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1197.5,845.0 L1193.5,836.0 L1201.5,836.0 Z" fill="#9a9aa0"/>
+<rect x="1140.12890625" y="292.0" width="114.7421875" height="20" fill="#1e1e1e"/>
+<text x="1197.5" y="306.5" font-size="12" text-anchor="middle" fill="#dcdcdf">model API answers</text>
+<rect x="1140.802734375" y="766.0" width="113.39453125" height="20" fill="#1e1e1e"/>
+<text x="1197.5" y="780.5" font-size="12" text-anchor="middle" fill="#dcdcdf">the server answers</text>
+</svg>

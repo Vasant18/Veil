@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1636" height="665" viewBox="4 60 1636 665" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<rect x="4" y="60" width="1636" height="665" fill="#1e1e1e"/>
+<rect x="40" y="110" width="1295" height="330" rx="2" fill="#1f262e" stroke="#3d8bd6" stroke-width="1.6"/>
+<rect x="40" y="96" width="283.375" height="28" fill="#4da3f0"/>
+<text x="51" y="115" font-size="14" font-weight="600" fill="#10202e">The decision order, in the control plane</text>
+<rect x="40" y="520" width="1295" height="169" rx="2" fill="#2a2336" stroke="#7a5ad0" stroke-width="1.6"/>
+<rect x="40" y="506" width="67.90625" height="28" fill="#7a5ad0"/>
+<text x="51" y="525" font-size="14" font-weight="600" fill="#f4f0ff">An ask</text>
+<text x="1384" y="118" font-size="14" fill="#a3a3aa">Never changes</text>
+<rect x="1380" y="130" width="240" height="160" fill="#181818" stroke="#4a4a4e" stroke-width="1.2"/>
+<rect x="1390" y="142" width="220" height="31" rx="5" fill="#1f1f20" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1402" y="162" font-size="13" fill="#ececec">an allow rule cannot undo a deny</text>
+<rect x="1390" y="179" width="220" height="31" rx="5" fill="#1f1f20" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1402" y="199" font-size="13" fill="#ececec">a rule error only makes it stricter</text>
+<rect x="1390" y="216" width="220" height="31" rx="5" fill="#1f1f20" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1402" y="236" font-size="13" fill="#ececec">an approval is for one call</text>
+<rect x="1390" y="253" width="220" height="31" rx="5" fill="#1f1f20" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1402" y="273" font-size="13" fill="#ececec">a revoked token voids it</text>
+<rect x="70" y="150" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="84" y="178.0" font-size="15" font-weight="600" fill="#ececec">Token and agent</text>
+<text x="84" y="202.0" font-size="12" fill="#a3a3aa">signed, not expired, not</text>
+<text x="84" y="218.0" font-size="12" fill="#a3a3aa">revoked; agent active</text>
+<rect x="325" y="150" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="339" y="178.0" font-size="15" font-weight="600" fill="#ececec">Deny rules</text>
+<text x="339" y="202.0" font-size="12" fill="#a3a3aa">any rule that matches,</text>
+<text x="339" y="218.0" font-size="12" fill="#a3a3aa">or fails to run, denies</text>
+<rect x="580" y="150" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="594" y="178.0" font-size="15" font-weight="600" fill="#ececec">Roles and scopes</text>
+<text x="594" y="202.0" font-size="12" fill="#a3a3aa">the agent&#x27;s roles and the</text>
+<text x="594" y="218.0" font-size="12" fill="#a3a3aa">token&#x27;s scopes must both</text>
+<text x="594" y="234.0" font-size="12" fill="#a3a3aa">allow the tool</text>
+<rect x="835" y="150" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="849" y="178.0" font-size="15" font-weight="600" fill="#ececec">Risk limit</text>
+<text x="849" y="202.0" font-size="12" fill="#a3a3aa">a score at the deny limit</text>
+<text x="849" y="218.0" font-size="12" fill="#a3a3aa">is refused</text>
+<rect x="1090" y="150" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1104" y="178.0" font-size="15" font-weight="600" fill="#ececec">Ask?</text>
+<text x="1104" y="202.0" font-size="12" fill="#a3a3aa">an ask rule, a role&#x27;s ask or</text>
+<text x="1104" y="218.0" font-size="12" fill="#a3a3aa">the risk ask limit</text>
+<rect x="70" y="330" width="215" height="83" rx="7" fill="#331f21" stroke="#e5484d" stroke-width="2"/>
+<text x="84" y="358.0" font-size="15" font-weight="600" fill="#ececec">Deny</text>
+<text x="84" y="382.0" font-size="12" fill="#a3a3aa">no token: the policy&#x27;s</text>
+<text x="84" y="398.0" font-size="12" fill="#a3a3aa">setting for unknown callers</text>
+<rect x="325" y="330" width="215" height="83" rx="7" fill="#331f21" stroke="#e5484d" stroke-width="2"/>
+<text x="339" y="358.0" font-size="15" font-weight="600" fill="#ececec">Deny</text>
+<text x="339" y="382.0" font-size="12" fill="#a3a3aa">names the rule</text>
+<rect x="580" y="330" width="215" height="83" rx="7" fill="#331f21" stroke="#e5484d" stroke-width="2"/>
+<text x="594" y="358.0" font-size="15" font-weight="600" fill="#ececec">Deny</text>
+<text x="594" y="382.0" font-size="12" fill="#a3a3aa">names the missing role</text>
+<text x="594" y="398.0" font-size="12" fill="#a3a3aa">or scope</text>
+<rect x="835" y="330" width="215" height="83" rx="7" fill="#331f21" stroke="#e5484d" stroke-width="2"/>
+<text x="849" y="358.0" font-size="15" font-weight="600" fill="#ececec">Deny</text>
+<text x="849" y="382.0" font-size="12" fill="#a3a3aa">the agent is flooding or</text>
+<text x="849" y="398.0" font-size="12" fill="#a3a3aa">misbehaving</text>
+<rect x="1090" y="330" width="215" height="99" rx="7" fill="#1b2c21" stroke="#35b25c" stroke-width="2"/>
+<text x="1104" y="358.0" font-size="15" font-weight="600" fill="#ececec">Allow</text>
+<text x="1104" y="382.0" font-size="12" fill="#a3a3aa">forwarded to the MCP server;</text>
+<text x="1104" y="398.0" font-size="12" fill="#a3a3aa">the decision is logged</text>
+<rect x="70" y="560" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="84" y="588.0" font-size="15" font-weight="600" fill="#ececec">Hold the call</text>
+<text x="84" y="612.0" font-size="12" fill="#a3a3aa">the data plane waits up to</text>
+<text x="84" y="628.0" font-size="12" fill="#a3a3aa">60 seconds; the agent is not</text>
+<text x="84" y="644.0" font-size="12" fill="#a3a3aa">told yet</text>
+<rect x="325" y="560" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="339" y="588.0" font-size="15" font-weight="600" fill="#ececec">Request created</text>
+<text x="339" y="612.0" font-size="12" fill="#a3a3aa">bound to the agent, tool and</text>
+<text x="339" y="628.0" font-size="12" fill="#a3a3aa">a hash of the exact</text>
+<text x="339" y="644.0" font-size="12" fill="#a3a3aa">arguments</text>
+<rect x="580" y="560" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="594" y="588.0" font-size="15" font-weight="600" fill="#ececec">A person decides</text>
+<text x="594" y="612.0" font-size="12" fill="#a3a3aa">sees the whole call;</text>
+<text x="594" y="628.0" font-size="12" fill="#a3a3aa">veilctl approve or deny</text>
+<rect x="835" y="560" width="215" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="849" y="588.0" font-size="15" font-weight="600" fill="#ececec">Decide it again</text>
+<text x="849" y="612.0" font-size="12" fill="#a3a3aa">agent, roles, policy and token</text>
+<text x="849" y="628.0" font-size="12" fill="#a3a3aa">must be unchanged</text>
+<rect x="1090" y="560" width="215" height="99" rx="7" fill="#1b2c21" stroke="#35b25c" stroke-width="2"/>
+<text x="1104" y="588.0" font-size="15" font-weight="600" fill="#ececec">Allow, once</text>
+<text x="1104" y="612.0" font-size="12" fill="#a3a3aa">the approval is spent; a</text>
+<text x="1104" y="628.0" font-size="12" fill="#a3a3aa">changed argument starts over</text>
+<path d="M285,199.5 L325,199.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M325.0,199.5 L316.0,203.6 L316.0,195.4 Z" fill="#9a9aa0"/>
+<path d="M540,199.5 L580,199.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M580.0,199.5 L571.0,203.6 L571.0,195.4 Z" fill="#9a9aa0"/>
+<path d="M795,199.5 L835,199.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M835.0,199.5 L826.0,203.6 L826.0,195.4 Z" fill="#9a9aa0"/>
+<path d="M1050,199.5 L1090,199.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1090.0,199.5 L1081.0,203.6 L1081.0,195.4 Z" fill="#9a9aa0"/>
+<path d="M177.5,249 L177.5,330" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M177.5,330.0 L173.4,321.0 L181.6,321.0 Z" fill="#9a9aa0"/>
+<path d="M432.5,249 L432.5,330" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M432.5,330.0 L428.4,321.0 L436.6,321.0 Z" fill="#9a9aa0"/>
+<path d="M687.5,249 L687.5,330" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M687.5,330.0 L683.5,321.0 L691.5,321.0 Z" fill="#9a9aa0"/>
+<path d="M942.5,249 L942.5,330" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M942.5,330.0 L938.5,321.0 L946.5,321.0 Z" fill="#9a9aa0"/>
+<path d="M1197.5,249 L1197.5,330" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1197.5,330.0 L1193.5,321.0 L1201.5,321.0 Z" fill="#9a9aa0"/>
+<path d="M285,609.5 L325,609.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M325.0,609.5 L316.0,613.5 L316.0,605.5 Z" fill="#9a9aa0"/>
+<path d="M540,609.5 L580,609.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M580.0,609.5 L571.0,613.5 L571.0,605.5 Z" fill="#9a9aa0"/>
+<path d="M795,609.5 L835,609.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M835.0,609.5 L826.0,613.5 L826.0,605.5 Z" fill="#9a9aa0"/>
+<path d="M1050,609.5 L1090,609.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1090.0,609.5 L1081.0,613.5 L1081.0,605.5 Z" fill="#9a9aa0"/>
+<path d="M1305,199.5 L1315.0,199.5 Q1325,199.5 1325.0,209.5 L1325.0,466.0 Q1325,480 1311.0,480.0 L191.5,480.0 Q177.5,480 177.5,494.0 L177.5,560" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M177.5,560.0 L173.4,551.0 L181.6,551.0 Z" fill="#9a9aa0"/>
+<rect x="160.826171875" y="279.5" width="33.34765625" height="20" fill="#1f262e"/>
+<text x="177.5" y="294.0" font-size="12" text-anchor="middle" fill="#dcdcdf">fails</text>
+<rect x="403.8203125" y="279.5" width="57.359375" height="20" fill="#1f262e"/>
+<text x="432.5" y="294.0" font-size="12" text-anchor="middle" fill="#dcdcdf">matches</text>
+<rect x="661.158203125" y="279.5" width="52.68359375" height="20" fill="#1f262e"/>
+<text x="687.5" y="294.0" font-size="12" text-anchor="middle" fill="#dcdcdf">missing</text>
+<rect x="919.158203125" y="279.5" width="46.68359375" height="20" fill="#1f262e"/>
+<text x="942.5" y="294.0" font-size="12" text-anchor="middle" fill="#dcdcdf">at limit</text>
+<rect x="1173.818359375" y="279.5" width="47.36328125" height="20" fill="#1f262e"/>
+<text x="1197.5" y="294.0" font-size="12" text-anchor="middle" fill="#dcdcdf">no ask</text>
+<rect x="735.912109375" y="470.0" width="30.67578125" height="20" fill="#1e1e1e"/>
+<text x="751.25" y="484.5" font-size="12" text-anchor="middle" fill="#dcdcdf">ask</text>
+</svg>

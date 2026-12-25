@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1572" height="709" viewBox="4 60 1572 709" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<rect x="4" y="60" width="1572" height="709" fill="#1e1e1e"/>
+<rect x="500" y="110" width="760" height="623" rx="2" fill="#1f2b24" stroke="#35b25c" stroke-width="1.6"/>
+<rect x="500" y="96" width="197.56640625" height="28" fill="#3fbf66"/>
+<text x="511" y="115" font-size="14" font-weight="600" fill="#102016">VEIL control plane (veilcp)</text>
+<rect x="40" y="110" width="360" height="163" rx="2" fill="#2b2620" stroke="#e8761a" stroke-width="1.6"/>
+<rect x="40" y="96" width="95.1015625" height="28" fill="#ff8a1f"/>
+<text x="51" y="115" font-size="14" font-weight="600" fill="#1e1e1e">Agent host</text>
+<rect x="40" y="300" width="360" height="143" rx="2" fill="#2a2336" stroke="#7a5ad0" stroke-width="1.6"/>
+<rect x="40" y="286" width="126.00390625" height="28" fill="#7a5ad0"/>
+<text x="51" y="305" font-size="14" font-weight="600" fill="#f4f0ff">VEIL data plane</text>
+<rect x="1340" y="110" width="200" height="330" rx="2" fill="#252526" stroke="#7a7a80" stroke-width="1.6"/>
+<rect x="1340" y="96" width="67.90234375" height="28" fill="#8a8a90"/>
+<text x="1351" y="115" font-size="14" font-weight="600" fill="#1e1e1e">People</text>
+<rect x="530" y="160" width="330" height="83" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="544" y="188.0" font-size="15" font-weight="600" fill="#ececec">Token issuer</text>
+<text x="544" y="212.0" font-size="12" fill="#a3a3aa">checks the signed login, then signs a</text>
+<text x="544" y="228.0" font-size="12" fill="#a3a3aa">token of minutes: scoped, revocable</text>
+<rect x="900" y="160" width="330" height="83" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="914" y="188.0" font-size="15" font-weight="600" fill="#ececec">Agent registry</text>
+<text x="914" y="212.0" font-size="12" fill="#a3a3aa">owner, roles, attributes, public keys;</text>
+<text x="914" y="228.0" font-size="12" fill="#a3a3aa">disable an agent, every token stops</text>
+<rect x="530" y="340" width="330" height="83" rx="7" fill="#1b2c21" stroke="#35b25c" stroke-width="2"/>
+<text x="544" y="368.0" font-size="15" font-weight="600" fill="#ececec">Decision engine</text>
+<text x="544" y="392.0" font-size="12" fill="#a3a3aa">deny rule, scope, risk limit, ask, allow;</text>
+<text x="544" y="408.0" font-size="12" fill="#a3a3aa">every answer says which step</text>
+<rect x="900" y="340" width="330" height="83" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="914" y="368.0" font-size="15" font-weight="600" fill="#ececec">Approvals</text>
+<text x="914" y="392.0" font-size="12" fill="#a3a3aa">an ask waits for a person, bound to</text>
+<text x="914" y="408.0" font-size="12" fill="#a3a3aa">the exact arguments; spent once</text>
+<rect x="530" y="480" width="330" height="83" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="544" y="508.0" font-size="15" font-weight="600" fill="#ececec">Risk score</text>
+<text x="544" y="532.0" font-size="12" fill="#a3a3aa">refusals, findings, first use, bursts,</text>
+<text x="544" y="548.0" font-size="12" fill="#a3a3aa">tier: tightens what is allowed</text>
+<rect x="900" y="480" width="330" height="83" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="914" y="508.0" font-size="15" font-weight="600" fill="#ececec">Decision log</text>
+<text x="914" y="532.0" font-size="12" fill="#a3a3aa">every decision and approval in a hash</text>
+<text x="914" y="548.0" font-size="12" fill="#a3a3aa">chain, signed checkpoints</text>
+<rect x="530" y="620" width="330" height="83" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="544" y="648.0" font-size="15" font-weight="600" fill="#ececec">Policy store</text>
+<text x="544" y="672.0" font-size="12" fill="#a3a3aa">data plane and authorization policies,</text>
+<text x="544" y="688.0" font-size="12" fill="#a3a3aa">versioned; dry run before a push</text>
+<rect x="900" y="620" width="330" height="83" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="914" y="648.0" font-size="15" font-weight="600" fill="#ececec">Audit</text>
+<text x="914" y="672.0" font-size="12" fill="#a3a3aa">every data plane&#x27;s audit lines,</text>
+<text x="914" y="688.0" font-size="12" fill="#a3a3aa">kept 30 days</text>
+<rect x="70" y="160.0" width="300" height="83" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="84" y="188.0" font-size="15" font-weight="600" fill="#ececec">veil mcp wrap</text>
+<text x="84" y="212.0" font-size="12" fill="#a3a3aa">holds the agent&#x27;s Ed25519 key;</text>
+<text x="84" y="228.0" font-size="12" fill="#a3a3aa">logs in, keeps a token fresh</text>
+<rect x="70" y="340.0" width="300" height="83" rx="7" fill="#2d2418" stroke="#e8761a" stroke-width="2"/>
+<text x="84" y="368.0" font-size="15" font-weight="600" fill="#ececec">AgentShield guard</text>
+<text x="84" y="392.0" font-size="12" fill="#a3a3aa">asks about every tool call,</text>
+<text x="84" y="408.0" font-size="12" fill="#a3a3aa">enforces the answer</text>
+<rect x="1360" y="152.0" width="160" height="99" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1374" y="180.0" font-size="15" font-weight="600" fill="#ececec">Administrator</text>
+<text x="1374" y="204.0" font-size="12" fill="#a3a3aa">agent add,</text>
+<text x="1374" y="220.0" font-size="12" fill="#a3a3aa">authz push,</text>
+<text x="1374" y="236.0" font-size="12" fill="#a3a3aa">policy push</text>
+<rect x="1360" y="340.0" width="160" height="83" rx="7" fill="#262627" stroke="#8c8c92" stroke-width="1.2"/>
+<text x="1374" y="368.0" font-size="15" font-weight="600" fill="#ececec">Approver</text>
+<text x="1374" y="392.0" font-size="12" fill="#a3a3aa">approve or</text>
+<text x="1374" y="408.0" font-size="12" fill="#a3a3aa">deny</text>
+<path d="M370,201.5 L530,201.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M530.0,201.5 L521.0,205.6 L521.0,197.4 Z" fill="#9a9aa0"/>
+<path d="M370.0,201.5 L379.0,197.4 L379.0,205.6 Z" fill="#9a9aa0"/>
+<path d="M370,381.5 L530,381.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M530.0,381.5 L521.0,385.6 L521.0,377.4 Z" fill="#9a9aa0"/>
+<path d="M370.0,381.5 L379.0,377.4 L379.0,385.6 Z" fill="#9a9aa0"/>
+<path d="M860,201.5 L900,201.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M900.0,201.5 L891.0,205.6 L891.0,197.4 Z" fill="#9a9aa0"/>
+<path d="M860,381.5 L900,381.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M900.0,381.5 L891.0,385.6 L891.0,377.4 Z" fill="#9a9aa0"/>
+<path d="M695.0,480 L695.0,423" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M695.0,423.0 L699.0,432.0 L691.0,432.0 Z" fill="#9a9aa0"/>
+<path d="M1065.0,423 L1065.0,480" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1065.0,480.0 L1061.0,471.0 L1069.0,471.0 Z" fill="#9a9aa0"/>
+<path d="M1360,201.5 L1230,201.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1230.0,201.5 L1239.0,197.4 L1239.0,205.6 Z" fill="#9a9aa0"/>
+<path d="M1360,381.5 L1230,381.5" fill="none" stroke="#9a9aa0" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M1230.0,381.5 L1239.0,377.4 L1239.0,385.6 Z" fill="#9a9aa0"/>
+<rect x="413.30078125" y="191.5" width="73.3984375" height="20" fill="#1e1e1e"/>
+<text x="450.0" y="206.0" font-size="12" text-anchor="middle" fill="#dcdcdf">login, token</text>
+<rect x="411.98046875" y="371.5" width="76.0390625" height="20" fill="#1e1e1e"/>
+<text x="450.0" y="386.0" font-size="12" text-anchor="middle" fill="#dcdcdf">ask, answer</text>
+<rect x="674.326171875" y="441.5" width="41.34765625" height="20" fill="#1f2b24"/>
+<text x="695.0" y="456.0" font-size="12" text-anchor="middle" fill="#dcdcdf">score</text>
+<rect x="1035.314453125" y="441.5" width="59.37109375" height="20" fill="#1f2b24"/>
+<text x="1065.0" y="456.0" font-size="12" text-anchor="middle" fill="#dcdcdf">recorded</text>
+<rect x="1273.9921875" y="191.5" width="42.015625" height="20" fill="#1e1e1e"/>
+<text x="1295.0" y="206.0" font-size="12" text-anchor="middle" fill="#dcdcdf">veilctl</text>
+<rect x="1266.654296875" y="371.5" width="56.69140625" height="20" fill="#1e1e1e"/>
+<text x="1295.0" y="386.0" font-size="12" text-anchor="middle" fill="#dcdcdf">answers</text>
+</svg>
