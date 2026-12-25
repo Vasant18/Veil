@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.1
+
+**Packaging**
+- The data plane is built for every platform that has a control plane: `darwin/arm64`,
+  `darwin/amd64`, `linux/arm64` and `linux/amd64`. Each release has a data plane
+  tarball and a control plane tarball for each of the four, and `SHA256SUMS`.
+- Release files are named `<name>-v<version>-<os>-<arch>.tar.gz`, for example
+  `veil-v0.1.1-linux-amd64.tar.gz` and `veil-controlplane-v0.1.1-linux-amd64.tar.gz`,
+  the same as the other products. Each unpacks into a directory of the same name.
+- `make dist` builds all eight; `make dist-veil-darwin-amd64` and
+  `make dist-veil-linux-amd64` build one data plane each.
+
 ## 0.1.0
 
 First public release.

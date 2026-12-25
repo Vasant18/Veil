@@ -246,7 +246,8 @@ The settings most people change (all of them are in
 
 One `veil` per place agents run; one `veilcp` per organisation. The data plane
 idles at about 4 MiB and the control plane at about 19 MiB. Release tarballs
-(`darwin` and `linux`, `arm64` and `amd64`), a `make docker` that builds both
+(a data plane one and a control plane one for each of `darwin` and `linux` on
+`arm64` and `amd64`), a `make docker` that builds both
 images (65 MB and 61 MB, non-root, distroless) and systemd unit files are in
 [docs/deploy.md](docs/deploy.md), with three layouts from one machine to a team
 with identities. Backing up the database and the issuer key, upgrading, rotating
@@ -312,7 +313,7 @@ for it, the streaming numbers and the fuzzers.
 
 ## Status and support
 
-Version 0.1.0, an early release. Report a problem on GitHub, and a vulnerability
+Version 0.1.1, an early release. Report a problem on GitHub, and a vulnerability
 privately ([SECURITY.md](SECURITY.md)). [CHANGELOG.md](CHANGELOG.md),
 [CONTRIBUTING.md](CONTRIBUTING.md), [RUNNING.md](RUNNING.md) (every port the
 scripts use). [`learn/`](learn) is the whole idea in one file. MIT.

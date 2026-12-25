@@ -4,8 +4,8 @@
 # veilctl inside it for admin commands) and demo-upstream (a fake model API
 # for docker-compose.yml).
 #
-#   docker build --target veil   -t veil:0.1.0   .
-#   docker build --target veilcp -t veilcp:0.1.0 .
+#   docker build --target veil   -t veil:0.1.1   .
+#   docker build --target veilcp -t veilcp:0.1.1 .
 #
 # Build for another CPU with --platform linux/amd64 (under emulation this is
 # slow on an Apple-silicon machine; build on the target architecture if you can).

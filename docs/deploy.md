@@ -17,23 +17,29 @@ You do not need the control plane to try VEIL. A single `veil` with a config
 file works alone; the control plane adds shared policy, central audit and
 AgentShield.
 
-**Platforms.** Release tarballs for `darwin` and `linux` on `arm64` and `amd64`
-hold `veilcp` and `veilctl`. `veil` itself is in the `darwin/arm64` and
-`linux/arm64` tarballs of this release; for `linux/amd64` build it from source
-(`make build`) or with Docker on an amd64 machine (`docker build --target
-veil-binary`). Built with Rust 1.89 and Go 1.27.4. Windows is not built.
+**Platforms.** Each release has two tarballs for each of `darwin/arm64`,
+`darwin/amd64`, `linux/arm64` and `linux/amd64`: `veil-vVERSION-OS-ARCH.tar.gz`
+holds the data plane, and `veil-controlplane-vVERSION-OS-ARCH.tar.gz` holds `veilcp`
+and `veilctl`, each with the licence, the changelog and the examples. `SHA256SUMS`
+lists them all. Built with Rust 1.89 and Go 1.27.4. Windows is not built.
 
 ## Install
 
-**A tarball** (`veil-0.1.0-linux-arm64.tar.gz`, with `SHA256SUMS`):
+**A tarball** (here `linux/amd64`; check it against `SHA256SUMS` first):
 
 ```sh
-tar -xzf veil-0.1.0-linux-arm64.tar.gz
-sudo install linux-arm64/veil linux-arm64/veilcp linux-arm64/veilctl /usr/local/bin/
+shasum -a 256 -c SHA256SUMS --ignore-missing
+tar -xzf veil-v0.1.1-linux-amd64.tar.gz
+tar -xzf veil-controlplane-v0.1.1-linux-amd64.tar.gz
+sudo install veil-v0.1.1-linux-amd64/veil \
+  veil-controlplane-v0.1.1-linux-amd64/veilcp veil-controlplane-v0.1.1-linux-amd64/veilctl /usr/local/bin/
 veil --version && veilcp --version && veilctl --version
 ```
 
-**Docker.** `make docker` builds `veil:0.1.0` (65 MB) and `veilcp:0.1.0` (61 MB,
+The data plane alone is enough to try VEIL on one machine; the control plane
+tarball is for a team.
+
+**Docker.** `make docker` builds `veil:0.1.1` (65 MB) and `veilcp:0.1.1` (61 MB,
 with `veilctl` inside). Both run as a non-root user on a distroless base.
 `docker-compose.yml` is a working example of the two together:
 
@@ -207,5 +213,4 @@ control plane shares them (it does not yet).
 - A health endpoint on the data plane. Check that it listens, or request a path
   no route serves and expect a `404` JSON error.
 - A control plane that runs as more than one process. There is one SQLite file.
-- Release tarballs of `veil` for `linux/amd64` and `darwin/amd64`.
 - Packages (`.deb`, `.rpm`, Homebrew).

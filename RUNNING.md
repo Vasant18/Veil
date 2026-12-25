@@ -34,3 +34,15 @@ fails at once, naming the port.
 
 The demo: `docker compose up --build -d`, then `docker compose down -v` when
 done; confirm nothing is left with `lsof -nP -iTCP:18020-18029 -sTCP:LISTEN`.
+
+## Building a release
+
+`make dist` opens no ports. It cross-compiles `veilcp` and `veilctl` for the four
+platforms, builds the data plane for `darwin/arm64` and `darwin/amd64` with Rust,
+and for `linux/arm64` and `linux/amd64` in Docker, then writes eight tarballs
+(`veil-vVERSION-OS-ARCH.tar.gz` and `veil-controlplane-vVERSION-OS-ARCH.tar.gz`) and
+`SHA256SUMS` into `dist/`. On an Apple-silicon Mac the `darwin/amd64` build took about
+7 minutes and the `linux/amd64` build, which runs under emulation, about 9 minutes
+the first time; both are quick when nothing changed. `make dist-veil-linux-amd64`
+builds that one alone. Afterwards check that no containers or listeners are left:
+`docker ps` and `lsof -nP -iTCP -sTCP:LISTEN`.
