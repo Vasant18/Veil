@@ -1,0 +1,8 @@
+# Policy 2 of the demo: the same, and personal data is redacted too.
+# A policy replaces the one before it and is laid over the plane's own file:
+# state everything you rely on, mode included.
+mode = "enforce"
+
+[detect]
+secrets = "redact"
+pii = "redact"

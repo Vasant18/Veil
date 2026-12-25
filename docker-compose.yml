@@ -31,6 +31,7 @@ services:
     volumes:
       - ./examples/demo/planes.txt:/etc/veilcp/planes.txt:ro
       - ./examples/demo/approvers.txt:/etc/veilcp/approvers.txt:ro
+      - ./examples:/examples:ro
       - veilcp-data:/data
     ports: ["127.0.0.1:18020:8790"]
 

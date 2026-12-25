@@ -6,7 +6,7 @@ use fixed ports say so below.
 
 | What | Ports | Notes |
 |---|---|---|
-| `veil` (the data plane) | 8787 | the default in `veil.example.toml`; change `listen` |
+| `veil` (the data plane) | 8787 | the default in `examples/veil.toml`; change `listen` |
 | `veilcp` (the control plane) | 8790 | the default of `-listen` |
 | `cargo test`, `cargo run --release -p veil --example load` | chosen by the OS | each test binds `127.0.0.1:0` and reads the port back |
 | `go test ./...` in `controlplane/`, `assistant/`, `attack/` | chosen by the OS | `httptest` servers |
@@ -15,10 +15,12 @@ use fixed ports say so below.
 | `scripts/attack.sh`, the AgentShield cases | 17925 control plane, 17926 and 17927 data planes (`laptop`, `ci`), 17928 the fake MCP server | run twice, with AgentShield off then on, one after the other |
 | `scripts/e2e-agentshield.sh` | 17920 control plane | refuses to start if any of 17920 to 17929 is in use, and checks all ten are free again when it ends |
 | `attack/cmd/veil-bench` | 17925 to 17928 | the same stack as the AgentShield attack cases |
+| `docker compose up` (the demo in `docker-compose.yml`) | 18020 (control plane), 18021 (data plane), on 127.0.0.1 | the demo's own range is 18020 to 18029; nothing else listens on a host port |
 
-AgentShield uses 17920 to 17929 and nothing else.
+AgentShield's scripts use 17920 to 17929 and nothing else; the compose demo uses 18020 to 18029.
 
 ```sh
+make test                          # or, by hand:
 cargo test && cargo clippy --all-targets -- -D warnings
 (cd controlplane && go vet ./... && go test -race ./...)
 (cd assistant && go test -race ./...)
@@ -29,3 +31,6 @@ scripts/attack.sh                  # 16 of 18 stopped, plus the AgentShield tabl
 
 A second run of an attack or end-to-end script while one is still running
 fails at once, naming the port.
+
+The demo: `docker compose up --build -d`, then `docker compose down -v` when
+done; confirm nothing is left with `lsof -nP -iTCP:18020-18029 -sTCP:LISTEN`.
