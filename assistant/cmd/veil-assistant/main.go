@@ -40,6 +40,10 @@ func run(args []string, out, errOut io.Writer, model llm.Model) (err error) {
 			err = errors.New(assistant.Text(err.Error()))
 		}
 	}()
+	if len(args) == 1 && (args[0] == "version" || args[0] == "-version" || args[0] == "--version") {
+		fmt.Fprintln(out, versionLine())
+		return nil
+	}
 	if len(args) == 0 || args[0] != "draft" {
 		return errors.New(`usage: veil-assistant draft [-since 24h] "what the policy should do"`)
 	}

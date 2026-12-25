@@ -32,7 +32,7 @@ use veil::shield::{ControlAuthorizer, Identity, Shield};
 
 #[derive(Parser)]
 #[command(
-    version,
+    version = env!("VEIL_VERSION_LINE"),
     about = "VEIL Shield: an inline firewall for agent traffic to model APIs"
 )]
 struct Args {

@@ -41,7 +41,12 @@ func main() {
 	approversFile := flag.String("approvers", "", "the people who may approve calls, one a line: name and token; with -issuer-key. Their tokens must differ from the admin's and every data plane's")
 	recordArgs := flag.Bool("record-args", false, "keep each call's arguments in the decision log, redacted, so a policy can be replayed against them; the log keeps only their hash otherwise")
 	issuerKey := flag.String("issuer-key", "", "the file that holds the keys that sign agent tokens, made if missing; without it agent tokens are off")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(versionLine())
+		return
+	}
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("veilcp: ")
 

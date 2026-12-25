@@ -100,6 +100,9 @@ func run(args []string, out io.Writer) (err error) {
 		return errors.New(usage)
 	}
 	switch args[0] {
+	case "version", "-version", "--version":
+		fmt.Fprintln(out, versionLine())
+		return nil
 	case "policy":
 		if len(args) < 2 {
 			return errors.New(usage)
