@@ -1,0 +1,20 @@
+# The data plane of the compose demo: monitor mode, a control plane to report
+# to, and a fake model API behind it.
+listen = "0.0.0.0:8787"
+mode = "monitor"
+fail = "closed"
+audit = "-"
+
+[detect]
+secrets = "redact"
+pii = "log"
+
+[control]
+url = "http://veilcp:8790"
+name = "demo"
+audit = true
+
+[[routes]]
+prefix = "/"
+upstream = "http://upstream:9000"
+format = "anthropic"

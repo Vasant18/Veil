@@ -1,0 +1,2 @@
+# name and token, one a line. Use long random values (openssl rand -hex 24).
+laptop  CHANGE-ME-plane-token

@@ -1,4 +1,4 @@
-# VEIL Shield data plane: copy to veil.toml and run `veil -c veil.toml`.
+# VEIL data plane: copy to veil.toml and run `veil -c veil.toml`.
 
 listen = "127.0.0.1:8787"   # localhost only: requests carry the agents' API keys
 mode = "monitor"            # start here: forward unchanged, log what enforce would do

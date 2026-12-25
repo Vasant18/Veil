@@ -6,3 +6,4 @@
 /controlplane/veilcp
 /controlplane/veilctl
 *.db
+/dist

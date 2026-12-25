@@ -1,0 +1,2 @@
+# name and token, one a line; the tokens must differ from the admin token and every plane token.
+alice  CHANGE-ME-approver-token

@@ -1,0 +1,7 @@
+target
+.git
+models
+*.db
+veil.toml
+veil-audit.jsonl
+dist

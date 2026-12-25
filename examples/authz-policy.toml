@@ -1,0 +1,23 @@
+# An AgentShield policy: push it with `veilctl authz push authz-policy.toml -activate`.
+anonymous = "deny"          # a call with no agent token is refused
+approval_ttl = "10m"        # how long a person has to answer an ask
+approvers = 1               # distinct approvers needed
+
+[[role]]
+name  = "finance-reader"
+allow = ["files:read_*", "files:list_*", "db:query"]
+ask   = ["mail:send_email"]
+
+[[rule]]
+name   = "no-deletes-in-prod"
+when   = 'call.tool.startsWith("delete") && agent.attrs.env == "prod"'
+effect = "deny"
+
+[[rule]]
+name   = "external-mail"
+when   = 'call.tool == "send_email" && has(call.args.to) && !call.args.to.endsWith("@example.com")'
+effect = "ask"
+
+[risk]
+ask_above  = 50
+deny_above = 85

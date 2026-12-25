@@ -1,0 +1,49 @@
+# A try-it setup: the control plane, a data plane in front of a fake model API,
+# and nothing else. The tokens here are demo values: change them for anything
+# real. Host ports 18020 (control plane) and 18021 (data plane), both on
+# 127.0.0.1.
+#
+#   docker compose up --build -d
+#   curl -s http://127.0.0.1:18021/v1/messages -H 'x-api-key: demo' ...   (see the README)
+#   docker compose down -v
+name: veil-demo
+
+services:
+  upstream:
+    build: {context: ., target: demo-upstream}
+    environment:
+      LISTEN: 0.0.0.0:9000
+
+  veilcp:
+    build:
+      context: .
+      target: veilcp
+    command:
+      - -listen=0.0.0.0:8790
+      - -db=/data/veilcp.db
+      - -planes=/etc/veilcp/planes.txt
+      - -approvers=/etc/veilcp/approvers.txt
+      - -issuer-key=/data/issuer.key
+      - -record-args
+    environment:
+      VEILCP_ADMIN_TOKEN: demo-admin-token-change-me-0123456789
+      VEILCTL_TOKEN: demo-admin-token-change-me-0123456789
+    volumes:
+      - ./examples/demo/planes.txt:/etc/veilcp/planes.txt:ro
+      - ./examples/demo/approvers.txt:/etc/veilcp/approvers.txt:ro
+      - veilcp-data:/data
+    ports: ["127.0.0.1:18020:8790"]
+
+  veil:
+    build:
+      context: .
+      target: veil
+    environment:
+      VEIL_PLANE_TOKEN: demo-plane-token-change-me-0123456789
+    volumes:
+      - ./examples/demo/veil.toml:/etc/veil/veil.toml:ro
+    ports: ["127.0.0.1:18021:8787"]
+    depends_on: [veilcp, upstream]
+
+volumes:
+  veilcp-data:
