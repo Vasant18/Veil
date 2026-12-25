@@ -455,12 +455,19 @@ where
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
-        let this = self.project();
-        let polled = this.inner.poll_frame(cx);
+        let mut this = self.project();
+        let polled = this.inner.as_mut().poll_frame(cx);
         match &polled {
             Poll::Ready(Some(Ok(frame))) => {
                 if let (Some(data), Some(w)) = (frame.data_ref(), this.watcher.as_mut()) {
                     w.feed(data);
+                }
+                // A body with a known length is not polled again after its last
+                // frame, so the end has to be noticed here.
+                if this.inner.is_end_stream()
+                    && let (Some(w), Some(done)) = (this.watcher.take(), this.done.take())
+                {
+                    done(w.end(true, None));
                 }
             }
             Poll::Ready(Some(Err(e))) => {
@@ -490,6 +497,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_body_of_known_length_is_complete_without_a_final_poll() {
+        use http_body_util::Full;
+        use std::sync::{Arc, Mutex};
+        use std::task::Waker;
+
+        let body = r#"{"model":"m","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}"#;
+        let got: Arc<Mutex<Option<Summary>>> = Arc::default();
+        let sink = got.clone();
+        let watcher = Watcher::new(Some(Format::Anthropic), Some("application/json"), Policy::default());
+        let mut watched = Box::pin(Watched::new(
+            Full::new(Bytes::from(body)),
+            watcher,
+            move |s| *sink.lock().unwrap() = Some(s),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(watched.as_mut().poll_frame(&mut cx), Poll::Ready(Some(Ok(_)))));
+        // hyper stops here for a Content-Length body: the body is dropped, not polled again.
+        drop(watched);
+        let s = got.lock().unwrap().take().expect("a summary");
+        assert!(s.complete, "an answer read to its end is complete: {:?}", s.error);
+    }
 
     fn watch(format: Format, ct: &str, chunks: &[&str]) -> Summary {
         let mut w = Watcher::new(Some(format), Some(ct), Policy::default());
