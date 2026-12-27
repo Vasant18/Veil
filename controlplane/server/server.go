@@ -27,6 +27,7 @@ import (
 	"github.com/Vasant18/veil/controlplane/agents"
 	"github.com/Vasant18/veil/controlplane/dryrun"
 	"github.com/Vasant18/veil/controlplane/policy"
+	"github.com/Vasant18/veil/controlplane/seal"
 	"github.com/Vasant18/veil/controlplane/store"
 	"github.com/Vasant18/veil/controlplane/token"
 )
@@ -57,6 +58,7 @@ type Server struct {
 	agentLocks sync.Map
 
 	approvers []planeCred
+	sealer    *seal.Sealer
 	apMu      sync.Mutex
 	apChanged chan struct{}
 }
@@ -135,6 +137,7 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /v1/agents/{name}/risk", s.agentRisk)
 	mux.Handle("GET /v1/approvals", s.adminOrApprover(http.HandlerFunc(s.listApprovals)))
 	mux.Handle("GET /v1/approvals/{id}", s.adminOrApprover(http.HandlerFunc(s.getApproval)))
+	mux.Handle("GET /v1/approvals/{id}/pages/{n}", s.adminOrApprover(http.HandlerFunc(s.getApprovalPage)))
 	mux.Handle("POST /v1/approvals/{id}/approve", s.approverAuth(s.vote("approve")))
 	mux.Handle("POST /v1/approvals/{id}/deny", s.approverAuth(s.vote("deny")))
 	plane("GET /v1/plane/approvals/{id}", s.planeApproval)

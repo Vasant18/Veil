@@ -38,7 +38,37 @@ CREATE TABLE IF NOT EXISTS approval_votes (
 	at_ms    INTEGER NOT NULL,
 	PRIMARY KEY (id, approver)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS approval_pages (
+	id       TEXT NOT NULL REFERENCES approvals(id),
+	approver TEXT NOT NULL,
+	page     INTEGER NOT NULL,
+	at_ms    INTEGER NOT NULL,
+	PRIMARY KEY (id, approver, page)
+) WITHOUT ROWID;
 `
+
+// migrateApprovals gives an approvals table made before long calls were kept
+// in pages the columns for them.
+func migrateApprovals(db *sql.DB) error {
+	for _, col := range []struct{ name, def string }{
+		{"text_sha", "TEXT NOT NULL DEFAULT ''"},
+		{"pages", "INTEGER NOT NULL DEFAULT 0"},
+		{"text_bytes", "INTEGER NOT NULL DEFAULT 0"},
+		{"sealed", "BLOB"},
+	} {
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('approvals') WHERE name = ?`, col.name).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE approvals ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+			return fmt.Errorf("adding the %s column to the approvals: %w", col.name, err)
+		}
+	}
+	return nil
+}
 
 // Statuses of an approval. A pending or approved one past its expiry reads as
 // expired.
@@ -69,6 +99,14 @@ type Approval struct {
 	CreatedMs int64  `json:"created_ms"`
 	ExpiresMs int64  `json:"expires_ms"`
 	Votes     []Vote `json:"votes"`
+	// A call too long for Args is read as text, in Pages pages, and approved
+	// by the text's hash.
+	TextSHA256 string `json:"text_sha256,omitempty"`
+	Pages      int    `json:"pages,omitempty"`
+	TextBytes  int    `json:"text_bytes,omitempty"`
+	// Sealed is the text, encrypted. It is written by CreateApproval, read by
+	// Store.Sealed, and erased when the request is over.
+	Sealed []byte `json:"-"`
 }
 
 // Vote is one person's answer.
@@ -82,12 +120,16 @@ type Vote struct {
 // maxLiveApprovals bounds what a flood of asks can make the table hold.
 var maxLiveApprovals = 5000
 
-const approvalCols = `id, agent, plane, server, tool, args_sha, args, step, rule, reason, status, need, created_ms, expires_ms`
+// maxSealedBytes bounds what the sealed texts of those requests can hold
+// together.
+var maxSealedBytes = 160 << 20
+
+const approvalCols = `id, agent, plane, server, tool, args_sha, args, step, rule, reason, status, need, created_ms, expires_ms, text_sha, pages, text_bytes`
 
 func scanApproval(row interface{ Scan(...any) error }, at time.Time) (*Approval, error) {
 	var a Approval
 	var args string
-	if err := row.Scan(&a.ID, &a.Agent, &a.Plane, &a.Server, &a.Tool, &a.ArgsSHA256, &args, &a.Step, &a.Rule, &a.Reason, &a.Status, &a.Need, &a.CreatedMs, &a.ExpiresMs); err != nil {
+	if err := row.Scan(&a.ID, &a.Agent, &a.Plane, &a.Server, &a.Tool, &a.ArgsSHA256, &args, &a.Step, &a.Rule, &a.Reason, &a.Status, &a.Need, &a.CreatedMs, &a.ExpiresMs, &a.TextSHA256, &a.Pages, &a.TextBytes); err != nil {
 		return nil, err
 	}
 	if args != "" {
@@ -129,7 +171,7 @@ func (s *Store) CreateApproval(ctx context.Context, a Approval, at time.Time) (*
 	}
 	defer tx.Rollback()
 	// What has run out is no longer live, so it no longer blocks a new request.
-	if _, err := tx.ExecContext(ctx, `UPDATE approvals SET status = 'expired' WHERE status IN ('pending', 'approved') AND expires_ms <= ?`, at.UnixMilli()); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE approvals SET status = 'expired', sealed = NULL WHERE status IN ('pending', 'approved') AND expires_ms <= ?`, at.UnixMilli()); err != nil {
 		return nil, false, err
 	}
 	row := tx.QueryRowContext(ctx, `SELECT `+approvalCols+` FROM approvals WHERE agent = ? AND plane = ? AND server = ? AND tool = ? AND args_sha = ? AND status IN ('pending', 'approved')`,
@@ -144,14 +186,47 @@ func (s *Store) CreateApproval(ctx context.Context, a Approval, at time.Time) (*
 		return nil, false, err
 	}
 	if live >= maxLiveApprovals {
-		return nil, false, fmt.Errorf("%d approvals are waiting: %w", live, ErrConflict)
+		return nil, false, conflictf("%d approvals are waiting", live)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO approvals (`+approvalCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.ID, a.Agent, a.Plane, a.Server, a.Tool, a.ArgsSHA256, string(a.Args), a.Step, a.Rule, a.Reason, a.Status, a.Need, a.CreatedMs, a.ExpiresMs); err != nil {
+	if len(a.Sealed) > 0 {
+		var held int
+		if err := tx.QueryRowContext(ctx, `SELECT ifnull(sum(length(sealed)), 0) FROM approvals`).Scan(&held); err != nil {
+			return nil, false, err
+		}
+		if held+len(a.Sealed) > maxSealedBytes {
+			return nil, false, conflictf("the long requests waiting hold %d bytes and there is no room for %d more", held, len(a.Sealed))
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO approvals (`+approvalCols+`, sealed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.Agent, a.Plane, a.Server, a.Tool, a.ArgsSHA256, string(a.Args), a.Step, a.Rule, a.Reason, a.Status, a.Need, a.CreatedMs, a.ExpiresMs,
+		a.TextSHA256, a.Pages, a.TextBytes, a.Sealed); err != nil {
 		return nil, false, err
 	}
-	a.Votes = []Vote{}
+	a.Votes, a.Sealed = []Vote{}, nil
 	return &a, true, tx.Commit()
+}
+
+// Sealed is the sealed text of a request, or nil once it has been erased.
+func (s *Store) Sealed(ctx context.Context, id string) ([]byte, error) {
+	var sealed []byte
+	err := s.db.QueryRowContext(ctx, `SELECT sealed FROM approvals WHERE id = ?`, id).Scan(&sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("approval %s: %w", id, ErrNotFound)
+	}
+	return sealed, err
+}
+
+// ShowPage records that a page of a request's text was given to an approver.
+func (s *Store) ShowPage(ctx context.Context, id, approver string, page int, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO approval_pages (id, approver, page, at_ms) VALUES (?, ?, ?, ?)`, id, approver, page, at.UnixMilli())
+	return err
+}
+
+// EraseLapsed erases the sealed text of requests that are over, those that ran
+// out unanswered among them.
+func (s *Store) EraseLapsed(ctx context.Context, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE approvals SET sealed = NULL WHERE sealed IS NOT NULL AND (status NOT IN ('pending', 'approved') OR expires_ms <= ?)`, at.UnixMilli())
+	return err
 }
 
 // ApprovalForCall is the newest request for a call that has not run out:
@@ -221,14 +296,30 @@ func (s *Store) Approvals(ctx context.Context, status string, at time.Time, limi
 	return out, nil
 }
 
+// conflict is an ErrConflict that says only its own reason.
+type conflict string
+
+func (c conflict) Error() string        { return string(c) }
+func (c conflict) Is(target error) bool { return target == ErrConflict }
+
+func conflictf(format string, args ...any) error { return conflict(fmt.Sprintf(format, args...)) }
+
 // ErrOwnApproval is returned when an approver may not vote on a request.
 var ErrOwnApproval = errors.New("not allowed to vote on this request")
 
 // Vote records one person's answer. A request that is not pending, a person
 // who has voted already, and an owner who may not vote (forbid) are refused.
 // One no ends it; enough yeses from different people approve it. The request
-// is returned as it stands after the vote.
+// is returned as it stands after the vote. A request read in pages is approved
+// with VoteSeen.
 func (s *Store) Vote(ctx context.Context, id, approver, vote, note, forbid string, at time.Time) (*Approval, error) {
+	return s.VoteSeen(ctx, id, approver, vote, note, forbid, "", at)
+}
+
+// VoteSeen is Vote with the hash of the text the approver read. A yes to a
+// request read in pages needs that hash, and every page shown to this
+// approver. A no needs neither.
+func (s *Store) VoteSeen(ctx context.Context, id, approver, vote, note, forbid, textSHA string, at time.Time) (*Approval, error) {
 	if vote != "approve" && vote != "deny" {
 		return nil, fmt.Errorf("%w: a vote is approve or deny", ErrInvalid)
 	}
@@ -249,14 +340,19 @@ func (s *Store) Vote(ctx context.Context, id, approver, vote, note, forbid strin
 		return nil, err
 	}
 	if a.Status != ApprovalPending {
-		return nil, fmt.Errorf("approval %s is already %s: %w", id, a.Status, ErrConflict)
+		return nil, conflictf("approval %s is already %s", id, a.Status)
 	}
 	if forbid != "" && strings.EqualFold(approver, forbid) {
 		return nil, fmt.Errorf("%s owns the agent, and this request needs %d approvers: %w", approver, a.Need, ErrOwnApproval)
 	}
+	if vote == "approve" {
+		if err := sawAll(ctx, tx, a, approver, textSHA); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO approval_votes (id, approver, vote, note, at_ms) VALUES (?, ?, ?, ?, ?)`, id, approver, vote, note, at.UnixMilli()); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			return nil, fmt.Errorf("%s has voted on %s already: %w", approver, id, ErrConflict)
+			return nil, conflictf("%s has voted on %s already", approver, id)
 		}
 		return nil, err
 	}
@@ -271,7 +367,7 @@ func (s *Store) Vote(ctx context.Context, id, approver, vote, note, forbid strin
 		a.Status = ApprovalApproved
 	}
 	if a.Status != ApprovalPending {
-		if _, err := tx.ExecContext(ctx, `UPDATE approvals SET status = ? WHERE id = ?`, a.Status, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE approvals SET status = ?, sealed = CASE WHEN ? = 'approved' THEN sealed END WHERE id = ?`, a.Status, a.Status, id); err != nil {
 			return nil, err
 		}
 	}
@@ -281,10 +377,33 @@ func (s *Store) Vote(ctx context.Context, id, approver, vote, note, forbid strin
 	return a, s.loadVotes(ctx, a)
 }
 
+func sawAll(ctx context.Context, tx *sql.Tx, a *Approval, approver, textSHA string) error {
+	if a.Pages == 0 {
+		if textSHA != "" {
+			return fmt.Errorf("%w: approval %s is not read in pages and takes no text hash", ErrInvalid, a.ID)
+		}
+		return nil
+	}
+	if textSHA == "" {
+		return fmt.Errorf("%w: approval %s is read in pages: read all %d and give the text's hash", ErrInvalid, a.ID, a.Pages)
+	}
+	if textSHA != a.TextSHA256 {
+		return conflictf("that is not the hash of the text of approval %s", a.ID)
+	}
+	var seen int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM approval_pages WHERE id = ? AND approver = ? AND page BETWEEN 1 AND ?`, a.ID, approver, a.Pages).Scan(&seen); err != nil {
+		return err
+	}
+	if seen != a.Pages {
+		return conflictf("%d of %d pages of approval %s have been shown to %s", seen, a.Pages, a.ID, approver)
+	}
+	return nil
+}
+
 // UseApproval spends an approval: it works once, and only before it expires.
 // The answer says whether this call was the one that spent it.
 func (s *Store) UseApproval(ctx context.Context, id string, at time.Time) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE approvals SET status = 'used', used_ms = ? WHERE id = ? AND status = 'approved' AND expires_ms > ?`, at.UnixMilli(), id, at.UnixMilli())
+	res, err := s.db.ExecContext(ctx, `UPDATE approvals SET status = 'used', used_ms = ?, sealed = NULL WHERE id = ? AND status = 'approved' AND expires_ms > ?`, at.UnixMilli(), id, at.UnixMilli())
 	if err != nil {
 		return false, err
 	}
@@ -301,6 +420,9 @@ func (s *Store) PruneApprovals(ctx context.Context, before time.Time) (int64, er
 	defer tx.Rollback()
 	where := `created_ms < ? AND (status NOT IN ('pending', 'approved') OR expires_ms <= ?)`
 	if _, err := tx.ExecContext(ctx, `DELETE FROM approval_votes WHERE id IN (SELECT id FROM approvals WHERE `+where+`)`, before.UnixMilli(), before.UnixMilli()); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM approval_pages WHERE id IN (SELECT id FROM approvals WHERE `+where+`)`, before.UnixMilli(), before.UnixMilli()); err != nil {
 		return 0, err
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM approvals WHERE `+where, before.UnixMilli(), before.UnixMilli())

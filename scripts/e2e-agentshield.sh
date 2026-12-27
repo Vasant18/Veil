@@ -1,8 +1,9 @@
 #!/bin/bash
 # AgentShield end to end, with the real binaries: veilcp, `veil mcp wrap`
 # around a fake MCP server, a scripted WAYNE agent that logs in with its own
-# key, an approval given through veilctl while the call waits, and the
-# decision log verified against a pinned issuer key. Offline: the model is
+# key, an approval given through veilctl while the call waits, a long call a
+# data plane wants a person to read in pages, and the decision log verified
+# against a pinned issuer key. Offline: the model is
 # scripted. Ports 17920 to 17929 only (the control plane uses 17920); every
 # process is killed on exit, and the script says whether anything was left.
 #
@@ -115,6 +116,42 @@ has "the ask is in the log" "$log" "research-agent  srv:send  ask"
 has "the approved call is in the log" "$log" "research-agent  srv:send  allow (approved)"
 has "the log verifies" "$(./veilctl decisions verify)" "verify"
 has "the risk score is readable" "$(./veilctl agent risk research-agent)" "of 100"
+
+# A data plane asks for a person on a call the role allows, and the call is
+# too long to show in one piece: it is read in pages and approved by its hash.
+tok=$(./veilctl agent token -agent research-agent -key research.key 2> /dev/null)
+{
+	printf '{"server":"srv","tool":"lookup","require_approval":true,"token":"%s","args":{"query":"' "$tok"
+	for _ in $(seq 2500); do printf 'a line of a long question\\n'; done
+	printf 'the last words"}}'
+} > long.json
+authorize() {
+	curl -sS -X POST "$VEILCTL_URL/v1/plane/authorize" -H "Authorization: Bearer $plane_token" --data-binary @long.json
+}
+a=$(authorize)
+has "the data plane's ask turns an allow into an ask" "$a" '"decision":"ask"'
+id=$(printf '%s' "$a" | sed -n 's/.*"approval":"\([0-9a-f]*\)".*/\1/p')
+list=$(./veilctl approvals)
+pages=$(printf '%s\n' "$list" | sed -n 's/.* in \([0-9]*\) pages$/\1/p')
+hash=$(printf '%s\n' "$list" | sed -n 's/^  text sha256  \([0-9a-f]*\)$/\1/p')
+has "a long call is listed in pages" "$list" "veilctl approvals $id -page 1"
+out=$(VEILCTL_APPROVER_TOKEN=$carol_token ./veilctl approve "$id" -sha256 "$hash" 2>&1 || true)
+has "it cannot be approved unread" "$out" "0 of $pages pages"
+for n in $(seq "$pages"); do
+	page=$(VEILCTL_APPROVER_TOKEN=$carol_token ./veilctl approvals "$id" -page "$n")
+	has "page $n is shown" "${page%%$'\n'*}" "page $n of $pages"
+done
+end=$(printf '%s\n' "$page" | sed -n 's/^  [|>] //p' | tr -d '\n' | grep -c 'the last words' || true)
+check "the last page holds the end of the call" "$end" 1
+out=$(VEILCTL_APPROVER_TOKEN=$carol_token ./veilctl approve "$id" -sha256 "$hash")
+has "read and approved by its hash" "$out" "is now approved"
+has "the approved long call goes through" "$(authorize)" '"decision":"allow"'
+log=$(./veilctl decisions list -from 1 -limit 100)
+has "the data plane's ask is in the log" "$log" "research-agent  srv:lookup  ask (plane-ask)"
+has "the log still verifies" "$(./veilctl decisions verify)" "verify"
+# The log's redacted copy (-record-args) is cut short; the rest is only sealed.
+clear=$(cat cp.db cp.db-wal 2> /dev/null | grep -ac 'the last words' || true)
+check "the database does not hold the end of the long call in the clear" "$clear" 0
 
 # Everything this script started is gone, and says so.
 stop

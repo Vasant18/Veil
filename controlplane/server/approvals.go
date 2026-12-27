@@ -124,6 +124,12 @@ func (s *Server) settleAsk(ctx context.Context, policy *authz.Policy, a *agents.
 	if found != nil {
 		switch found.Status {
 		case store.ApprovalApproved:
+			if found.Pages > 0 {
+				if text, hidden := renderText(b.Args); len(hidden) > 0 || textHash(text) != found.TextSHA256 {
+					return Answer{Decision: authz.Decision{Effect: authz.Deny, Step: authz.StepUnshowable,
+						Reason: fmt.Sprintf("request %s was approved for another text than this call's, so it is not spent", found.ID)}, Agent: a.Name}, found.ID, nil
+				}
+			}
 			used, err := s.store.UseApproval(ctx, found.ID, now)
 			if err != nil {
 				return Answer{}, "", err
@@ -142,7 +148,15 @@ func (s *Server) settleAsk(ctx context.Context, policy *authz.Policy, a *agents.
 			return asking(d, a, found), found.ID, nil
 		}
 	}
-	shown, hidden := approvalArgs(b.Args)
+	var shown json.RawMessage
+	var text string
+	var hidden []string
+	paged := s.sealer != nil && len(b.Args) > maxApprovalArgs
+	if paged {
+		text, hidden = renderText(b.Args)
+	} else {
+		shown, hidden = approvalArgs(b.Args)
+	}
 	if len(hidden) > 0 {
 		// A person must see all of what they approve.
 		return Answer{Decision: authz.Decision{Effect: authz.Deny, Step: authz.StepUnshowable,
@@ -157,18 +171,33 @@ func (s *Server) settleAsk(ctx context.Context, policy *authz.Policy, a *agents.
 		Step: d.Step, Rule: d.Rule, Reason: d.Reason, Need: policy.Approvers,
 		CreatedMs: now.UnixMilli(), ExpiresMs: now.Add(policy.ApprovalWindow()).UnixMilli(),
 	}
+	if paged {
+		req.TextSHA256, req.TextBytes, req.Pages = textHash(text), len(text), len(paginate(text))
+		if req.Sealed, err = s.sealer.Seal([]byte(text), textBinding(&req)); err != nil {
+			return Answer{}, "", err
+		}
+	}
 	made, created, err := s.store.CreateApproval(ctx, req, now)
 	if err != nil {
 		return Answer{}, "", err
 	}
 	if created {
-		if err := s.record(ctx, "approval.request", map[string]any{"approval": made.ID, "agent": a.Name, "plane": plane, "server": made.Server, "tool": made.Tool,
-			"args_sha256": sha, "need": made.Need, "expires_ms": made.ExpiresMs, "step": d.Step, "rule": d.Rule}); err != nil {
+		entry := map[string]any{"approval": made.ID, "agent": a.Name, "plane": plane, "server": made.Server, "tool": made.Tool,
+			"args_sha256": sha, "need": made.Need, "expires_ms": made.ExpiresMs, "step": d.Step, "rule": d.Rule}
+		noteText(entry, made)
+		if err := s.record(ctx, "approval.request", entry); err != nil {
 			return Answer{}, "", err
 		}
 		s.approvalNotify()
 	}
 	return asking(d, a, made), made.ID, nil
+}
+
+// noteText adds to a log entry which text a long request is about.
+func noteText(entry map[string]any, a *store.Approval) {
+	if a.Pages > 0 {
+		entry["text_sha256"], entry["pages"] = a.TextSHA256, a.Pages
+	}
 }
 
 func asking(d authz.Decision, a *agents.Agent, ap *store.Approval) Answer {
@@ -228,6 +257,20 @@ func approvalArgs(raw []byte) (json.RawMessage, []string) {
 	if len(raw) > maxApprovalArgs {
 		return nil, []string{fmt.Sprintf("the arguments are %d bytes and at most %d can be shown", len(raw), maxApprovalArgs)}
 	}
+	v, hidden := hideSecrets(raw)
+	if v == nil && len(hidden) > 0 {
+		return nil, hidden
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return nil, []string{"the arguments cannot be written out"}
+	}
+	return json.RawMessage(escapeText(string(out))), hidden
+}
+
+// hideSecrets decodes a call's arguments and replaces the values under names
+// that look like secrets, listing them.
+func hideSecrets(raw []byte) (any, []string) {
 	var v any
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.UseNumber()
@@ -258,11 +301,7 @@ func approvalArgs(raw []byte) (json.RawMessage, []string) {
 	}
 	v = walk(v, "")
 	sort.Strings(hidden)
-	out, err := json.Marshal(v)
-	if err != nil {
-		return nil, []string{"the arguments cannot be written out"}
-	}
-	return json.RawMessage(escapeText(string(out))), hidden
+	return v, hidden
 }
 
 // escapeText writes control characters, and the characters that reorder or
@@ -313,7 +352,8 @@ func (s *Server) getApproval(w http.ResponseWriter, r *http.Request) {
 func (s *Server) vote(kind string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var b struct {
-			Note string `json:"note"`
+			Note       string `json:"note"`
+			TextSHA256 string `json:"text_sha256"`
 		}
 		if r.ContentLength != 0 && !decode(w, r, 4<<10, &b) {
 			return
@@ -333,7 +373,14 @@ func (s *Server) vote(kind string) http.HandlerFunc {
 				forbid = a.Owner
 			}
 		}
-		updated, err := s.store.Vote(ctx, id, who, kind, b.Note, forbid, now)
+		// A yes to a long request is checked against the text as it is now.
+		if kind == "approve" && ap.Pages > 0 && ap.Status == store.ApprovalPending {
+			if _, err := s.pagesOf(ctx, ap); err != nil {
+				storeError(w, err)
+				return
+			}
+		}
+		updated, err := s.store.VoteSeen(ctx, id, who, kind, b.Note, forbid, b.TextSHA256, now)
 		if errors.Is(err, store.ErrOwnApproval) {
 			fail(w, http.StatusForbidden, err.Error())
 			return
@@ -342,7 +389,9 @@ func (s *Server) vote(kind string) http.HandlerFunc {
 			storeError(w, err)
 			return
 		}
-		if !s.recorded(w, r, "approval."+kind, map[string]any{"approval": id, "approver": who, "note": b.Note, "status": updated.Status, "agent": updated.Agent}) {
+		entry := map[string]any{"approval": id, "approver": who, "note": b.Note, "status": updated.Status, "agent": updated.Agent}
+		noteText(entry, updated)
+		if !s.recorded(w, r, "approval."+kind, entry) {
 			return
 		}
 		if updated.Status == store.ApprovalApproved {
@@ -401,8 +450,12 @@ func (s *Server) planeApproval(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Tidy drops requests that ran out long ago.
+// tidyApprovals erases the text of requests that are over and drops those that
+// ran out long ago.
 func (s *Server) tidyApprovals(ctx context.Context) {
+	if err := s.store.EraseLapsed(ctx, s.now()); err != nil {
+		log.Printf("veilcp: erasing the text of old approvals: %v", err)
+	}
 	if n, err := s.store.PruneApprovals(ctx, s.now().Add(-7*24*time.Hour)); err != nil {
 		log.Printf("veilcp: pruning approvals: %v", err)
 	} else if n > 0 {

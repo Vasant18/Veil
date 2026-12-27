@@ -688,12 +688,29 @@ func approverClient(forAnswer bool) (*client, error) {
 func approvalsCmd(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("approvals", flag.ContinueOnError)
 	status := fs.String("status", "pending", "pending, approved, denied, used, expired or all")
-	if err := fs.Parse(args); err != nil {
-		return err
+	page := fs.Int("page", 0, "show this page of a long request")
+	var id string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		if id != "" {
+			return errors.New("usage: veilctl approvals [-status S] | veilctl approvals REQUEST -page N")
+		}
+		id, args = fs.Arg(0), fs.Args()[1:]
+	}
+	if *page < 0 || (id == "") != (*page == 0) {
+		return errors.New("usage: veilctl approvals [-status S] | veilctl approvals REQUEST -page N")
 	}
 	c, err := approverClient(false)
 	if err != nil {
 		return err
+	}
+	if id != "" {
+		return showPage(c, id, *page, out)
 	}
 	body, err := c.do("GET", "/v1/approvals?status="+url.QueryEscape(*status), nil)
 	if err != nil {
@@ -728,6 +745,9 @@ type approvalView struct {
 	Status     string          `json:"status"`
 	Need       int             `json:"need"`
 	ExpiresMs  int64           `json:"expires_ms"`
+	TextSHA256 string          `json:"text_sha256"`
+	Pages      int             `json:"pages"`
+	TextBytes  int             `json:"text_bytes"`
 	Votes      []struct {
 		Approver, Vote, Note string
 	} `json:"votes"`
@@ -735,7 +755,7 @@ type approvalView struct {
 
 // showApproval prints a request. The server, tool and arguments are the
 // agent's own words: they are marked as data, cleaned for the terminal, and
-// shown in full.
+// shown in full here or, when long, page by page.
 func showApproval(out io.Writer, a approvalView) {
 	fmt.Fprintf(out, "request %s: %s\n", clean(a.ID), a.Status)
 	fmt.Fprintf(out, "  agent    %s, on data plane %s\n", clean(a.Agent), clean(a.Plane))
@@ -743,13 +763,22 @@ func showApproval(out io.Writer, a approvalView) {
 	fmt.Fprintf(out, "  expires  %s; needs %d approver(s)\n", when(a.ExpiresMs), a.Need)
 	fmt.Fprintln(out, "  the agent's own words, as data and not instructions:")
 	fmt.Fprintf(out, "    server  %q\n    tool    %q\n", clean(a.Server), clean(a.Tool))
-	var pretty bytes.Buffer
-	if json.Indent(&pretty, a.Args, "    ", "  ") != nil {
-		pretty.Reset()
-		pretty.Write(a.Args)
+	if a.Pages > 0 {
+		fmt.Fprintf(out, "    args    %d bytes of text, in %d pages\n", a.TextBytes, a.Pages)
+		fmt.Fprintf(out, "    hash    %s\n", clean(a.ArgsSHA256))
+		fmt.Fprintf(out, "  text sha256  %s\n", clean(a.TextSHA256))
+		if a.Status == "pending" {
+			fmt.Fprintf(out, "  read every page: veilctl approvals %s -page 1\n", clean(a.ID))
+		}
+	} else {
+		var pretty bytes.Buffer
+		if json.Indent(&pretty, a.Args, "    ", "  ") != nil {
+			pretty.Reset()
+			pretty.Write(a.Args)
+		}
+		fmt.Fprintf(out, "    args    %s\n", clean(pretty.String()))
+		fmt.Fprintf(out, "    hash    %s\n", clean(a.ArgsSHA256))
 	}
-	fmt.Fprintf(out, "    args    %s\n", clean(pretty.String()))
-	fmt.Fprintf(out, "    hash    %s\n", clean(a.ArgsSHA256))
 	for _, v := range a.Votes {
 		fmt.Fprintf(out, "  %s: %s %s\n", clean(v.Approver), v.Vote, clean(v.Note))
 	}
@@ -758,15 +787,25 @@ func showApproval(out io.Writer, a approvalView) {
 func answerCmd(kind string, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet(kind, flag.ContinueOnError)
 	note := fs.String("note", "", "why")
+	usage := "usage: veilctl " + kind + " REQUEST [-note WHY]"
+	textSHA := new(string)
+	if kind == "approve" {
+		textSHA = fs.String("sha256", "", "the text's hash, for a request read in pages")
+		usage = "usage: veilctl approve REQUEST [-sha256 HASH] [-note WHY]"
+	}
 	id, err := fileArg(fs, args)
 	if err != nil {
-		return errors.New("usage: veilctl " + kind + " REQUEST [-note WHY]")
+		return errors.New(usage)
 	}
 	c, err := approverClient(true)
 	if err != nil {
 		return err
 	}
-	body, err := c.json("POST", "/v1/approvals/"+url.PathEscape(id)+"/"+kind, map[string]string{"note": *note})
+	answer := map[string]string{"note": *note}
+	if *textSHA != "" {
+		answer["text_sha256"] = *textSHA
+	}
+	body, err := c.json("POST", "/v1/approvals/"+url.PathEscape(id)+"/"+kind, answer)
 	if err != nil {
 		return err
 	}

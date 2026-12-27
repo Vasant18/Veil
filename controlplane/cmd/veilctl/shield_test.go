@@ -20,6 +20,7 @@ import (
 
 	"github.com/Vasant18/veil/controlplane/agents"
 	"github.com/Vasant18/veil/controlplane/decisions"
+	"github.com/Vasant18/veil/controlplane/seal"
 	"github.com/Vasant18/veil/controlplane/server"
 	"github.com/Vasant18/veil/controlplane/store"
 	"github.com/Vasant18/veil/controlplane/token"
@@ -69,6 +70,11 @@ func start(t *testing.T) *env {
 	}
 	srv.SetIssuer(iss)
 	srv.SetRecordArgs(true)
+	sealer, err := seal.New(bytes.Repeat([]byte{7}, seal.KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.SetSealer(sealer)
 	if err := srv.SetApprovers(map[string]string{"carol": carol}); err != nil {
 		t.Fatal(err)
 	}

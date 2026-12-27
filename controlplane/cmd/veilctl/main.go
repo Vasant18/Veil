@@ -43,7 +43,7 @@ func main() {
 }
 
 const usage = `usage: veilctl policy check|push|list|show|activate ... | planes | audit [flags] | dryrun FILE [flags]
-       veilctl agent ... | token revoke | issuer ... | authz ... | approvals | approve | deny | decisions ...  (AgentShield; veilctl agent for the list)`
+       veilctl agent ... | token revoke | issuer ... | authz ... | approvals [REQUEST -page N] | approve | deny | decisions ...  (AgentShield; veilctl agent for the list)`
 
 type client struct {
 	base  string

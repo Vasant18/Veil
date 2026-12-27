@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Vasant18/veil/controlplane/seal"
 	"github.com/Vasant18/veil/controlplane/server"
 	"github.com/Vasant18/veil/controlplane/store"
 	"github.com/Vasant18/veil/controlplane/token"
@@ -41,6 +42,7 @@ func main() {
 	approversFile := flag.String("approvers", "", "the people who may approve calls, one a line: name and token; with -issuer-key. Their tokens must differ from the admin's and every data plane's")
 	recordArgs := flag.Bool("record-args", false, "keep each call's arguments in the decision log, redacted, so a policy can be replayed against them; the log keeps only their hash otherwise")
 	issuerKey := flag.String("issuer-key", "", "the file that holds the keys that sign agent tokens, made if missing; without it agent tokens are off")
+	sealKey := flag.String("seal-key", "", "the file that holds the key long calls waiting for approval are sealed with, made if missing; with -issuer-key, and by default its path with .seal added")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *showVersion {
@@ -71,6 +73,14 @@ func main() {
 			log.Fatal(err)
 		}
 		srv.SetIssuer(iss)
+		if *sealKey == "" {
+			*sealKey = *issuerKey + ".seal"
+		}
+		sealer, err := seal.Load(*sealKey)
+		if err != nil {
+			log.Fatal(err)
+		}
+		srv.SetSealer(sealer)
 		srv.SetRecordArgs(*recordArgs)
 		if *approversFile != "" {
 			approvers, err := readTokens(*approversFile, "approver")
@@ -83,8 +93,8 @@ func main() {
 			log.Printf("%d approvers in %s", len(approvers), *approversFile)
 		}
 		log.Printf("agent tokens on, signed with the keys in %s", *issuerKey)
-	} else if *recordArgs || *approversFile != "" {
-		log.Fatal("-record-args and -approvers need -issuer-key: agent tokens, and so approvals and the decision log, are off without it")
+	} else if *recordArgs || *approversFile != "" || *sealKey != "" {
+		log.Fatal("-record-args, -approvers and -seal-key need -issuer-key: agent tokens, and so approvals and the decision log, are off without it")
 	}
 	tls := *cert != "" && *key != ""
 	if host, _, err := net.SplitHostPort(*listen); err == nil && !tls {
