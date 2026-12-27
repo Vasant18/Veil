@@ -331,7 +331,9 @@ A call whose arguments are over 32 KiB is not refused for its size. The control
 plane writes the whole call as indented JSON text, up to 1 MiB, with every
 character a person cannot see written as a `\u` escape, and cuts it into pages
 of at most 32 KiB. The request carries the number of pages, the size and the
-SHA-256 of the whole text.
+SHA-256 of the whole text. `authorize` itself still takes at most 1 MiB of
+arguments (400 past that), and indentation and escapes make the text longer than
+the arguments, so a call somewhat under 1 MiB can also be refused.
 
 ```console
 $ veilctl approvals
