@@ -28,6 +28,9 @@ const (
 	// StepUnshowable refuses a call that needs approval when its arguments
 	// cannot be shown to the approver in full.
 	StepUnshowable = "approval-unshowable"
+	// StepPlaneAsk: the data plane wanted a person for a call the policy would
+	// have allowed.
+	StepPlaneAsk   = "plane-ask"
 	StepBadRequest = "bad-request"
 )
 
@@ -76,6 +79,21 @@ func (p *Policy) ForAnonymous() Decision {
 		return Decision{Effect: Allow, Step: StepAnonymous, Reason: "the call has no agent token, and the policy lets unregistered callers through while they are found"}
 	}
 	return Decision{Effect: Deny, Step: StepAnonymous, Reason: "the call has no agent token"}
+}
+
+// RequiringApproval is the decision for a call whose data plane wants a person
+// to approve it: an allow becomes an ask, or a refusal where there is no agent
+// to ask for. A deny and an ask stay as they are, so this only ever tightens.
+func (d Decision) RequiringApproval(registered bool) Decision {
+	if d.Effect != Allow {
+		return d
+	}
+	out := Decision{Effect: Ask, Step: StepPlaneAsk, Permission: d.Permission, Failed: d.Failed,
+		Reason: "the data plane requires a person to approve this call"}
+	if !registered {
+		out.Effect, out.Reason = Deny, "the data plane requires a person to approve this call, and a call with no agent token cannot be approved"
+	}
+	return out
 }
 
 // Decide runs the decision order on one call:

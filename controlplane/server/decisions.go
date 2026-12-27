@@ -137,6 +137,8 @@ type decisionBody struct {
 	Risk       int             `json:"risk,omitempty"`
 	Factors    map[string]int  `json:"risk_factors,omitempty"`
 	Approval   string          `json:"approval,omitempty"`
+	// The data plane asked for a person, whatever the policy said.
+	RequireApproval bool `json:"require_approval,omitempty"`
 }
 
 // canonicalArgs is the arguments with their keys in order and no spacing, so
@@ -219,7 +221,7 @@ func replayed(recs []decisions.Record) []authz.Call {
 		}
 		c := authz.Call{
 			Seq: rec.Seq, TimeMs: rec.TimeMs, Plane: b.Plane, Agent: b.Agent, Server: b.Server, Tool: b.Tool,
-			Scopes: b.Scopes, Iat: b.Iat, Exp: b.Exp, Effect: b.Decision, Step: b.Step,
+			Scopes: b.Scopes, Iat: b.Iat, Exp: b.Exp, Effect: b.Decision, Step: b.Step, RequireApproval: b.RequireApproval,
 			Risk: authz.Risk{Score: b.Risk, Factors: b.Factors}, HasArgs: len(b.Args) > 0,
 		}
 		if c.HasArgs {

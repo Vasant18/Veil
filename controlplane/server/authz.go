@@ -177,6 +177,9 @@ type authorizeBody struct {
 	Tool   string          `json:"tool"`
 	Args   json.RawMessage `json:"args"`
 	Token  string          `json:"token"`
+	// RequireApproval turns an allow into an ask for this call. It cannot
+	// loosen a decision.
+	RequireApproval bool `json:"require_approval"`
 }
 
 // Answer is what a data plane is told about one call.
@@ -233,7 +236,7 @@ func (s *Server) agentLock(name string) *sync.Mutex {
 // decision nobody can see is not made. For an agent, scoring the call, deciding
 // it, counting it and logging it happen under the agent's lock.
 func (s *Server) decide(ctx context.Context, plane string, b authorizeBody) (Answer, error) {
-	body := decisionBody{Plane: plane, Server: authz.Clean(b.Server), Tool: authz.Clean(b.Tool), ArgsSHA256: argsHash(b.Args)}
+	body := decisionBody{Plane: plane, Server: authz.Clean(b.Server), Tool: authz.Clean(b.Tool), ArgsSHA256: argsHash(b.Args), RequireApproval: b.RequireApproval}
 	if s.recordArgs {
 		body.Args = redactArgs(b.Args)
 	}
@@ -255,7 +258,11 @@ func (s *Server) decide(ctx context.Context, plane string, b authorizeBody) (Ans
 		if err := s.store.NoteUnknown(ctx, plane, b.Server, b.Tool, s.now()); err != nil {
 			return Answer{}, err
 		}
-		return finish(Answer{Decision: policy.ForAnonymous()})
+		d := policy.ForAnonymous()
+		if b.RequireApproval {
+			d = d.RequiringApproval(false)
+		}
+		return finish(Answer{Decision: d})
 	}
 	agent, claims, err := s.principal(ctx, b.Token, plane)
 	var refusal tokenRefusal
@@ -279,6 +286,9 @@ func (s *Server) decide(ctx context.Context, plane string, b authorizeBody) (Ans
 		Agent: agent, Claims: claims, Plane: plane, Server: b.Server, Tool: b.Tool, Args: b.Args,
 		Risk: authzRisk(score), Now: now,
 	})
+	if b.RequireApproval {
+		d = d.RequiringApproval(true)
+	}
 	ans := Answer{Decision: d, Agent: agent.Name}
 	if d.Effect == authz.Ask {
 		var id string

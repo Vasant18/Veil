@@ -28,6 +28,8 @@ type Call struct {
 	Effect  string
 	Step    string
 	HasArgs bool
+	// RequireApproval is what the data plane asked for on this call.
+	RequireApproval bool
 }
 
 // Change is one decision that would come out differently.
@@ -94,6 +96,9 @@ func Replay(p *Policy, calls []Call, agentOf func(string) (*agents.Agent, bool))
 				in.Claims = &token.Claims{Sub: c.Agent, Scopes: c.Scopes, Iat: c.Iat, Exp: c.Exp}
 			}
 			now = p.Decide(in)
+		}
+		if c.RequireApproval {
+			now = now.RequiringApproval(c.Agent != "")
 		}
 		rep.Checked++
 		if now.Effect == c.Effect {
