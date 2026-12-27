@@ -148,6 +148,7 @@ veil --version
 | `-issuer-key` | off | The file that holds the keys that sign agent tokens (made with mode 0600 if missing). Without it AgentShield's tokens, approvals and decision log are off |
 | `-approvers` | none | The people who may approve calls, one a line: a name and a token. Needs `-issuer-key` |
 | `-record-args` | off | Keep each call's arguments in the decision log, redacted, so a policy can be replayed against them. Needs `-issuer-key` |
+| `-seal-key` | the issuer key's path with `.seal` | The file that holds the key that seals long calls waiting for approval (made with mode 0600 if missing). Needs `-issuer-key` |
 | `-version` | | Print the version |
 
 | Environment | Meaning |
@@ -163,7 +164,7 @@ and different from the others. Keep the token files at mode 0600.
 |---|---|---|
 | `VEILCTL_URL` | `veilctl`, `veil-assistant` | The control plane's address (default `http://127.0.0.1:8790`) |
 | `VEILCTL_TOKEN` | `veilctl`, `veil-assistant` | The admin token |
-| `VEILCTL_APPROVER_TOKEN` | `veilctl approve`, `deny` | An approver's token |
+| `VEILCTL_APPROVER_TOKEN` | `veilctl approve`, `deny`, `approvals` | An approver's token. Pages of a long call count as read only when fetched with it |
 | `VEILCTL_STATE` | `veilctl` | Where it keeps pinned issuer keys and the last verified checkpoint |
 | `VEIL_PLANE_TOKEN` | `veil` | This data plane's token (the name is `[control] token_env`) |
 | `VEIL_ASSISTANT_ANTHROPIC_KEY` | `veil-assistant` | A model key for drafting policies. Read from nowhere else |

@@ -260,7 +260,8 @@ call). Requests older than a week are dropped.
   might read differently.
 - **An approver sees the whole call, or there is no approval.** The request
   keeps the arguments in full (up to 32 KiB), beside the agent, the data plane,
-  the server, the tool, the hash and the expiry. A value under a name that
+  the server, the tool, the hash and the expiry; a longer call is
+  [read in pages](#long-calls-are-read-in-pages). A value under a name that
   looks like a secret is not kept, and a call whose arguments hold one, or are
   too large to read, is refused (step `approval-unshowable`, with the paths that
   could not be shown) rather than approved by someone who could not see it. The
@@ -306,6 +307,67 @@ call). Requests older than a week are dropped.
 Every step is in the decision log: `approval.request`, `approval.approve` or
 `approval.deny`, `approval.grant` when enough have approved, and `approval.use`
 when the call is decided again and the approval is spent.
+
+#### A data plane can require a person
+
+`POST /v1/plane/authorize` takes `"require_approval": true`. A data plane sends
+it when it has its own reason to want a person for this call, such as what it
+has seen in the session. It only tightens:
+
+| The policy's answer | With `require_approval` |
+|---|---|
+| allow | ask (step `plane-ask`), approved by the policy's `approvers` |
+| allow, for a call with no agent token | deny: there is no agent to approve it for |
+| ask | ask, unchanged |
+| deny | deny, unchanged |
+
+The decision log records `require_approval` on the decision, and a dry run of a
+new policy keeps it. A control plane older than this field rejects the request
+(400), so the data plane does not get an allow by mistake.
+
+#### Long calls are read in pages
+
+A call whose arguments are over 32 KiB is not refused for its size. The control
+plane writes the whole call as indented JSON text, up to 1 MiB, with every
+character a person cannot see written as a `\u` escape, and cuts it into pages
+of at most 32 KiB. The request carries the number of pages, the size and the
+SHA-256 of the whole text.
+
+```console
+$ veilctl approvals
+  ...
+    args    61240 bytes of text, in 2 pages
+  text sha256  <hash>
+  read every page: veilctl approvals <id> -page 1
+$ veilctl approvals <id> -page 1
+request <id>: page 1 of 2
+  ...
+$ veilctl approvals <id> -page 2
+$ veilctl approve <id> -sha256 <hash>
+```
+
+- **The yes names the text.** `approve` must carry `text_sha256`, equal to the
+  request's. A request that is shown in one piece takes none.
+- **Every page, by every approver.** A yes is refused until each page has been
+  served to that approver's own token. Pages read with the admin token, or by
+  another approver, count for nobody else, and `veilctl approve` fetches none
+  itself. A no needs no pages.
+- **One request, one reading.** The same call asked again after a request is
+  over is a new request: its pages are read again.
+- **Checked when used.** Before an approval is spent, the call being decided is
+  written out again and must give the approved hash.
+- **Stored sealed.** The text is kept encrypted (AES-256-GCM) under a key in a
+  file of its own (`-seal-key`), bound to its request, so changed or moved bytes
+  do not open. It is erased when the request is denied, used or expired. All
+  waiting texts together are held to 160 MiB; past that a new long call gets an
+  error, not an approval. With `-record-args` the decision log also keeps its
+  usual redacted copy, with strings cut to 200 bytes.
+- **What it cannot show** is still refused: a secret under a secret-like name,
+  text over 1 MiB, or a control plane with no sealing key.
+
+`veilctl` prints a page in rows of at most 80 columns, each starting with `|`
+for a new line or `>` for more of the same one, so none of the agent's words can
+pass for what `veilctl` says.
 
 ### Decision log (`controlplane/decisions`)
 
@@ -519,6 +581,7 @@ Tests use WAYNE's scripted model. A real model key is read only from
 | `POST /v1/plane/authorize` | data plane | Decide one call |
 | `GET /v1/plane/approvals/{id}?wait=` | data plane | Wait for an approval |
 | `GET /v1/approvals`, `POST /v1/approvals/{id}/approve`, `POST /v1/approvals/{id}/deny` | approver | Approvals |
+| `GET /v1/approvals/{id}/pages/{n}` | approver (the admin may read; it counts for nobody) | One page of a long call |
 | `GET /v1/agents/{name}/risk` | admin | Score and factors |
 | `GET /v1/decisions?from=`, `GET /v1/decisions/checkpoints` | admin | The log |
 
@@ -548,6 +611,10 @@ Tests use WAYNE's scripted model. A real model key is read only from
   judged and what is run are one tree.
 - **Approval binding:** the hash of the exact arguments, single use, and
   expiry. An approval for one call cannot be spent on another.
+- **A data plane can only tighten.** `require_approval` turns an allow into an
+  ask and changes nothing else.
+- **Long calls** are approved by the hash of their whole text, only by an
+  approver who was served every page, and are stored sealed.
 - **Time:** token lifetimes, approvals and risk windows use the control
   plane's clock, never a data plane's or an agent's.
 
@@ -643,6 +710,12 @@ reports the attack as having got through.
   the stronger form and is not built.
 - **One control plane process.** State is one SQLite file under one lock: there
   is no replication, and the risk and approval state live in that process.
+- **A served page is not a read page.** The control plane knows that each page
+  went to the approver's token, not that a person looked at it.
+- **Long waiting calls share 160 MiB.** An agent that fills it makes further
+  long asks fail until some end; short asks are not affected. That failure is
+  an error answer, not a decision in the log, like the cap of 5000 waiting
+  requests.
 - **A held stdio call blocks the wrap's other messages** while it waits for a
   person: the wrap reads the agent's stream in order.
 - **Monitor mode asks.** A call that would need approval creates a request in

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+**AgentShield**
+- A data plane can require a person for a call: `require_approval` on
+  `POST /v1/plane/authorize` turns an allow into an ask (step `plane-ask`). It
+  cannot loosen a decision, and the decision log records it.
+- A call over 32 KiB can be approved. The approver reads it in pages
+  (`veilctl approvals ID -page N`) and approves the SHA-256 of the whole text
+  (`veilctl approve ID -sha256 HASH`), only after every page was served to them.
+  The text is stored sealed. The database gains its columns on first start.
+- `veilcp -seal-key` names the sealing key, by default the issuer key's path
+  with `.seal`. Back it up with the other keys.
+
 ## 0.1.1
 
 **Packaging**

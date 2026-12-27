@@ -117,6 +117,7 @@ has the details.
 |---|---|---|
 | Policies, audit, agent registry, decision log, approvals | `veilcp -db` (one SQLite file) | Yes, with the next row |
 | The keys that sign agent tokens and checkpoints | `veilcp -issuer-key` | Yes. Losing it logs every agent out and breaks checking old checkpoints |
+| The key that seals long calls waiting for approval | `veilcp -seal-key` (default: the issuer key's path with `.seal`) | Yes, as a secret, apart from the database. Without it waiting long calls cannot be read |
 | Plane and approver tokens | `planes.txt`, `approvers.txt`, mode 0600 | Yes, as secrets |
 | A data plane's audit | `audit` in `veil.toml` (a file, or `-` for standard output) | As your logging needs |
 | Tool pins | `[mcp] pins` (default `~/.config/veil/pins.json`) | Yes: it is what you approved |
