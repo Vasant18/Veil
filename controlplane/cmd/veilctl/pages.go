@@ -46,7 +46,12 @@ func showPage(c *client, id string, n int, out io.Writer) error {
 	if n < p.Pages {
 		fmt.Fprintf(out, "next: veilctl approvals %s -page %d\n", clean(id), n+1)
 	} else {
-		fmt.Fprintf(out, "to approve, once you have read every page: veilctl approve %s -sha256 %s\n", clean(id), clean(p.TextSHA256))
+		line := fmt.Sprintf("to approve, once you have read every page: veilctl approve %s -sha256 %s", clean(id), clean(p.TextSHA256))
+		if made(id, "-_") && made(p.TextSHA256, "") {
+			whole(out, line)
+		} else {
+			fmt.Fprintln(out, line)
+		}
 	}
 	return nil
 }
@@ -58,10 +63,7 @@ func showPage(c *client, id string, n int, out io.Writer) error {
 func markRows(out io.Writer, line string) {
 	mark, start, width := "|", 0, 0
 	for i, r := range line {
-		w := 1
-		if r > 0x7e {
-			w = 2
-		}
+		w := columns(r)
 		if width+w > rowWidth {
 			fmt.Fprintf(out, "  %s %s\n", mark, line[start:i])
 			mark, start, width = ">", i, 0

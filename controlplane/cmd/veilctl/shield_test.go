@@ -525,8 +525,8 @@ func TestWhatAControlPlaneSendsIsCleanedForTheTerminal(t *testing.T) {
 		if strings.ContainsAny(out, "\x1b\x07\u202e\u2066\u200b\u2028") {
 			t.Errorf("veilctl %s printed a control character: %q", strings.Join(args, " "), out)
 		}
-		if !strings.Contains(out, "?") {
-			t.Errorf("veilctl %s: nothing was marked as cleaned: %q", strings.Join(args, " "), out)
+		if !strings.Contains(out, `\u001b`) {
+			t.Errorf("veilctl %s: nothing was written out: %q", strings.Join(args, " "), out)
 		}
 	}
 }
@@ -733,12 +733,16 @@ func TestNothingTheControlPlaneSaysReachesTheTerminalRaw(t *testing.T) {
 			r.Body.Close()
 			var out []byte
 			switch mode {
-			case "answers":
+			case "answers", "long answers":
+				add := evil
+				if mode == "long answers" {
+					add = strings.Repeat("padding ", 30) + evil
+				}
 				var v any
 				if json.Unmarshal(body, &v) != nil {
 					out = body
 				} else {
-					out, _ = json.Marshal(taint(v, evil))
+					out, _ = json.Marshal(taint(v, add))
 				}
 			case "errors":
 				r.StatusCode, r.Status = 500, "500 "+evil
@@ -769,7 +773,7 @@ func TestNothingTheControlPlaneSaysReachesTheTerminalRaw(t *testing.T) {
 		{"approve", ids[0], "-note", "ok"}, {"deny", ids[1], "-note", "no"}, {"token", "revoke", jti},
 	}
 	bad := func(r rune) bool { return r != '\n' && r != '\t' && unsafe(r) }
-	for _, mode := range []string{"answers", "errors", "errors without a message"} {
+	for _, mode := range []string{"answers", "long answers", "errors", "errors without a message"} {
 		ts := hostile(mode)
 		t.Setenv("VEILCTL_URL", ts.URL)
 		for _, args := range cmds {
@@ -777,7 +781,9 @@ func TestNothingTheControlPlaneSaysReachesTheTerminalRaw(t *testing.T) {
 			err := run(args, &buf)
 			shown := buf.String()
 			if err != nil {
-				shown += "\n" + err.Error()
+				var said bytes.Buffer
+				report(&said, err)
+				shown += "\n" + said.String()
 			}
 			if i := strings.IndexFunc(shown, bad); i >= 0 {
 				t.Errorf("%s: veilctl %s printed U+%04X:\n%q", mode, strings.Join(args, " "), []rune(shown[i:])[0], shown)
@@ -785,6 +791,13 @@ func TestNothingTheControlPlaneSaysReachesTheTerminalRaw(t *testing.T) {
 			// A policy is a document with lines of its own; nothing else is.
 			if args[0] == "authz" && args[1] == "show" {
 				continue
+			}
+			// Everything here is ASCII once written out, so bytes are columns.
+			for _, l := range strings.Split(shown, "\n") {
+				if len(l) > 80 {
+					t.Errorf("%s: veilctl %s left the terminal to wrap %d columns: %q", mode, strings.Join(args, " "), len(l), l)
+					break
+				}
 			}
 			for _, l := range strings.Split(shown, "\n") {
 				if strings.HasPrefix(strings.TrimSpace(l), "FORGED-LINE") {
@@ -845,7 +858,7 @@ func TestEveryThingPrintedIsCleanedEvenWhenAFieldForgotToBe(t *testing.T) {
 	// Cut at every byte, so a rune split between writes is still one rune.
 	for cut := 0; cut <= len(in); cut++ {
 		out.Reset()
-		w.rest = nil
+		w = &cleanWriter{w: &out}
 		w.Write([]byte(in[:cut]))
 		w.Write([]byte(in[cut:]))
 		if got, want := out.String(), text(in); got != want {

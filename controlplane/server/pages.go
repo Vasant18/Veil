@@ -11,12 +11,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/Vasant18/veil/controlplane/seal"
 	"github.com/Vasant18/veil/controlplane/store"
+	"github.com/Vasant18/veil/controlplane/visible"
 )
 
 // A call too long to show in one piece is rendered as indented text, sealed,
@@ -57,27 +56,16 @@ func renderText(raw []byte) (string, []string) {
 	}
 	var b strings.Builder
 	for _, r := range strings.TrimSuffix(out.String(), "\n") {
-		switch {
-		case r == '\n' || !unseen(r):
+		if r == '\n' {
 			b.WriteRune(r)
-		case r > 0xffff:
-			hi, lo := utf16.EncodeRune(r)
-			fmt.Fprintf(&b, "\\u%04x\\u%04x", hi, lo)
-		default:
-			fmt.Fprintf(&b, "\\u%04x", r)
+		} else {
+			visible.WriteRune(&b, r)
 		}
 		if b.Len() > maxApprovalText {
 			return "", tooLong
 		}
 	}
 	return b.String(), nil
-}
-
-// unseen reports whether a person could miss a character: controls, format and
-// direction characters, spaces other than the plain one, private-use and
-// unassigned code points, variation selectors and fillers.
-func unseen(r rune) bool {
-	return !unicode.IsPrint(r) || unicode.In(r, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point)
 }
 
 // indentBytes counts the indentation of v's text, stopping once over limit.

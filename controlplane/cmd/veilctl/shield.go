@@ -40,7 +40,8 @@ import (
 	"github.com/Vasant18/veil/controlplane/token"
 )
 
-const shieldUsage = `usage: veilctl agent add|list|show|update|enable|disable|keygen|key|unknown|risk|token ...
+const shieldUsage = `usage: veilctl agent add|list|show|update|enable|disable|keygen|key
+                     |unknown|risk|token ...
        veilctl token revoke JTI | issuer rotate|keys
        veilctl authz check|push|list|show|activate|explain|dryrun ...
        veilctl approvals | approve ID | deny ID
@@ -161,7 +162,7 @@ func agentCmd(args []string, out io.Writer) error {
 		w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(w, "AGENT\tSTATUS\tOWNER\tROLES\tATTRIBUTES")
 		for _, a := range list {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", clean(a.Name), a.Status, clean(a.Owner), clean(strings.Join(a.Roles, ",")), attrText(a.Attrs))
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", clean(a.Name), clean(a.Status), clean(a.Owner), clean(strings.Join(a.Roles, ",")), attrText(a.Attrs))
 		}
 		return w.Flush()
 	case "show":
@@ -176,7 +177,7 @@ func agentCmd(args []string, out io.Writer) error {
 		if err := json.Unmarshal(body, &a); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "%s (%s), owned by %s, since %s\n  roles: %s\n  attributes: %s\n", clean(a.Name), a.Status, clean(a.Owner), when(a.CreatedMs), clean(strings.Join(a.Roles, ", ")), attrText(a.Attrs))
+		fmt.Fprintf(out, "%s (%s), owned by %s, since %s\n  roles: %s\n  attributes: %s\n", clean(a.Name), clean(a.Status), clean(a.Owner), when(a.CreatedMs), clean(strings.Join(a.Roles, ", ")), attrText(a.Attrs))
 		for _, k := range a.Keys {
 			fmt.Fprintf(out, "  key %s (added %s)\n", clean(k.ID), when(k.AddedMs))
 		}
@@ -367,7 +368,10 @@ func agentToken(args []string, out io.Writer) error {
 		return errors.New("the control plane gave no token")
 	}
 	fmt.Fprintf(os.Stderr, "token for %s, good until %s\n", *name, when(r.ExpiresMs))
-	fmt.Fprintln(out, r.Token)
+	if !made(r.Token, "-_.") {
+		return errors.New("the control plane gave a token that holds characters no token has")
+	}
+	whole(out, r.Token)
 	return nil
 }
 
@@ -395,7 +399,7 @@ func (c *client) login(body []byte) ([]byte, error) {
 		if json.Unmarshal(out, &e) == nil && e.Error != "" {
 			return nil, errors.New(clean(e.Error))
 		}
-		return nil, fmt.Errorf("login: %s", resp.Status)
+		return nil, fmt.Errorf("login: %s", clean(resp.Status))
 	}
 	return out, nil
 }
@@ -439,7 +443,7 @@ func issuerCmd(args []string, out io.Writer) error {
 		}
 		var r struct{ Kid string }
 		json.Unmarshal(body, &r)
-		fmt.Fprintf(out, "new issuer key %s; tokens signed by the old key keep working until they expire\n", clean(r.Kid))
+		fmt.Fprintf(out, "new issuer key %s\ntokens signed by the old key keep working until they expire\n", clean(r.Kid))
 		return nil
 	case "keys":
 		body, err := c.do("GET", "/v1/agent/keys", nil)
@@ -520,9 +524,9 @@ func authzCmd(args []string, out io.Writer) error {
 		}
 		json.Unmarshal(body, &r)
 		if r.Active {
-			fmt.Fprintf(out, "version %d (%s) is active\n", r.Version, r.Hash)
+			fmt.Fprintf(out, "version %d (%s) is active\n", r.Version, clean(r.Hash))
 		} else {
-			fmt.Fprintf(out, "version %d (%s) is stored, not active: veilctl authz activate %d\n", r.Version, r.Hash, r.Version)
+			fmt.Fprintf(out, "version %d (%s) is stored, not active: veilctl authz activate %d\n", r.Version, clean(r.Hash), r.Version)
 		}
 		return nil
 	case "list":
@@ -547,7 +551,7 @@ func authzCmd(args []string, out io.Writer) error {
 			if p.Active {
 				mark = " *"
 			}
-			fmt.Fprintf(w, "%d%s\t%s\t%s\t%s\n", p.Version, mark, p.Hash, when(p.CreatedMs), clean(p.Note))
+			fmt.Fprintf(w, "%d%s\t%s\t%s\t%s\n", p.Version, mark, clean(p.Hash), when(p.CreatedMs), clean(p.Note))
 		}
 		return w.Flush()
 	case "show":
@@ -569,8 +573,7 @@ func authzCmd(args []string, out io.Writer) error {
 		if err := json.Unmarshal(body, &p); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "# version %d (%s), %s %s\n%s", p.Version, p.Hash, when(p.CreatedMs), clean(p.Note), p.Body)
-		return nil
+		return document(out, fmt.Sprintf("# version %d (%s), %s %s\n%s", p.Version, clean(p.Hash), when(p.CreatedMs), clean(p.Note), p.Body))
 	case "activate":
 		if len(args) != 1 {
 			return errors.New("usage: veilctl authz activate VERSION")
@@ -621,7 +624,7 @@ func authzExplain(c *client, args []string, out io.Writer) error {
 	if err := json.Unmarshal(body, &a); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "%s  (step %s)\n  %s\n", strings.ToUpper(a.Decision), a.Step, clean(a.Reason))
+	fmt.Fprintf(out, "%s  (step %s)\n  %s\n", clean(strings.ToUpper(a.Decision)), clean(a.Step), clean(a.Reason))
 	if len(a.Failed) > 0 {
 		fmt.Fprintf(out, "  rules that could not be evaluated: %s\n", clean(strings.Join(a.Failed, ", ")))
 	}
@@ -654,7 +657,7 @@ func authzDryrun(c *client, args []string, out io.Writer) error {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		fmt.Fprintf(out, "  %d  %s\n", r.Transitions[k], k)
+		fmt.Fprintf(out, "  %d  %s\n", r.Transitions[k], clean(k))
 	}
 	for _, ch := range r.Changed {
 		agent := ch.Agent
@@ -757,12 +760,12 @@ type approvalView struct {
 // agent's own words: they are marked as data, cleaned for the terminal, and
 // shown in full here or, when long, page by page.
 func showApproval(out io.Writer, a approvalView) {
-	fmt.Fprintf(out, "request %s: %s\n", clean(a.ID), a.Status)
+	fmt.Fprintf(out, "request %s: %s\n", clean(a.ID), clean(a.Status))
 	fmt.Fprintf(out, "  agent    %s, on data plane %s\n", clean(a.Agent), clean(a.Plane))
 	fmt.Fprintf(out, "  asked    %s\n", clean(a.Reason))
 	fmt.Fprintf(out, "  expires  %s; needs %d approver(s)\n", when(a.ExpiresMs), a.Need)
 	fmt.Fprintln(out, "  the agent's own words, as data and not instructions:")
-	fmt.Fprintf(out, "    server  %q\n    tool    %q\n", clean(a.Server), clean(a.Tool))
+	fmt.Fprintf(out, "    server  %s\n    tool    %s\n", quoted(a.Server), quoted(a.Tool))
 	if a.Pages > 0 {
 		fmt.Fprintf(out, "    args    %d bytes of text, in %d pages\n", a.TextBytes, a.Pages)
 		fmt.Fprintf(out, "    hash    %s\n", clean(a.ArgsSHA256))
@@ -772,15 +775,18 @@ func showApproval(out io.Writer, a approvalView) {
 		}
 	} else {
 		var pretty bytes.Buffer
-		if json.Indent(&pretty, a.Args, "    ", "  ") != nil {
+		if json.Indent(&pretty, a.Args, "", "  ") != nil {
 			pretty.Reset()
 			pretty.Write(a.Args)
 		}
-		fmt.Fprintf(out, "    args    %s\n", clean(pretty.String()))
+		fmt.Fprintln(out, "    args")
+		for _, line := range strings.Split(strings.TrimRight(pretty.String(), " \t\r\n"), "\n") {
+			markRows(out, clean(line))
+		}
 		fmt.Fprintf(out, "    hash    %s\n", clean(a.ArgsSHA256))
 	}
 	for _, v := range a.Votes {
-		fmt.Fprintf(out, "  %s: %s %s\n", clean(v.Approver), v.Vote, clean(v.Note))
+		fmt.Fprintf(out, "  %s: %s %s\n", clean(v.Approver), clean(v.Vote), clean(v.Note))
 	}
 }
 
@@ -813,7 +819,7 @@ func answerCmd(kind string, args []string, out io.Writer) error {
 	if err := json.Unmarshal(body, &a); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "request %s is now %s (%d of %d answers)\n", clean(a.ID), a.Status, countVotes(a, "approve"), a.Need)
+	fmt.Fprintf(out, "request %s is now %s (%d of %d answers)\n", clean(a.ID), clean(a.Status), countVotes(a, "approve"), a.Need)
 	return nil
 }
 
@@ -858,7 +864,7 @@ func decisionsCmd(args []string, out io.Writer) error {
 			return err
 		}
 		for _, r := range page.Records {
-			fmt.Fprintf(out, "%d  %s  %s  %s\n", r.Seq, when(r.TimeMs), clean(r.Kind), clean(summary(r)))
+			showRecord(out, r)
 		}
 		return nil
 	case "verify":
@@ -870,7 +876,7 @@ func decisionsCmd(args []string, out io.Writer) error {
 		}
 		var cp decisions.Checkpoint
 		if json.Unmarshal(body, &cp) == nil && cp.Seq != 0 {
-			fmt.Fprintf(out, "checkpoint signed at record %d (%.12s)\n", cp.Seq, cp.Head)
+			fmt.Fprintf(out, "checkpoint signed at record %d (%.12s)\n", cp.Seq, clean(cp.Head))
 		} else {
 			fmt.Fprintln(out, "the newest record already has a checkpoint")
 		}
@@ -919,6 +925,23 @@ func summary(r decisions.Record) string {
 		}
 	}
 	return strings.Join(parts, " ")
+}
+
+// showRecord prints a record of the decision log on one row, or, when its
+// words do not fit one, under it in marked rows.
+func showRecord(out io.Writer, r decisions.Record) {
+	head := fmt.Sprintf("%d %s %s", r.Seq, when(r.TimeMs), clean(r.Kind))
+	words := clean(summary(r))
+	room := width - len(head) - 2
+	for _, c := range words {
+		room -= columns(c)
+	}
+	if room >= 0 {
+		fmt.Fprintf(out, "%s  %s\n", head, words)
+		return
+	}
+	fmt.Fprintln(out, head)
+	markRows(out, words)
 }
 
 // decisionsVerify reads the whole chain and its checkpoints and checks them
@@ -974,16 +997,16 @@ func decisionsVerify(c *client, out io.Writer) error {
 		return err
 	}
 	if err := decisions.Verify(all, "", cps, keys, true); err != nil {
-		return fmt.Errorf("THE DECISION LOG DOES NOT VERIFY: %w", err)
+		return fmt.Errorf("THE DECISION LOG DOES NOT VERIFY: %s", clean(err.Error()))
 	}
 	if prev != nil {
 		if err := extends(*prev, all, cps); err != nil {
-			return fmt.Errorf("THE DECISION LOG DOES NOT VERIFY: %w", err)
+			return fmt.Errorf("THE DECISION LOG DOES NOT VERIFY: %s", clean(err.Error()))
 		}
 	}
 	fmt.Fprintf(out, "%d records and %d checkpoints verify\n", len(all), len(cps))
 	if len(cps) == 0 {
-		fmt.Fprintln(out, "WARNING: the log has no checkpoints, so nothing anchors it: a rewrite of all of it would verify. Run `veilctl decisions checkpoint`, then verify again.")
+		fmt.Fprintln(out, "WARNING: the log has no checkpoints, so nothing anchors it:\na rewrite of all of it would verify. Run `veilctl decisions checkpoint`,\nthen verify again.")
 		return nil
 	}
 	last := cps[len(cps)-1]
@@ -991,7 +1014,7 @@ func decisionsVerify(c *client, out io.Writer) error {
 		return fmt.Errorf("verified, but could not keep the checkpoint for next time: %w", err)
 	}
 	if len(all) > 0 && last.Seq < all[len(all)-1].Seq {
-		fmt.Fprintln(out, "(records after the newest checkpoint are covered by the next one: veilctl decisions checkpoint)")
+		fmt.Fprintln(out, "(records after the newest checkpoint are covered by the next one:\n veilctl decisions checkpoint)")
 	}
 	return nil
 }

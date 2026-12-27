@@ -37,13 +37,20 @@ import (
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, "veilctl:", err)
+		report(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
+// report prints why a command failed, which may quote the control plane.
+func report(w io.Writer, err error) {
+	fmt.Fprintln(&cleanWriter{w: w}, "veilctl:", err)
+}
+
 const usage = `usage: veilctl policy check|push|list|show|activate ... | planes | audit [flags] | dryrun FILE [flags]
-       veilctl agent ... | token revoke | issuer ... | authz ... | approvals [REQUEST -page N] | approve | deny | decisions ...  (AgentShield; veilctl agent for the list)`
+       veilctl agent ... | token revoke | issuer ... | authz ...
+       veilctl approvals [REQUEST -page N] | approve | deny | decisions ...
+       (the last two lines are AgentShield; veilctl agent for the list)`
 
 type client struct {
 	base  string
@@ -179,7 +186,7 @@ func policyCmd(sub string, args []string, out io.Writer) error {
 			Hash    string
 		}
 		json.Unmarshal(body, &r)
-		fmt.Fprintf(out, "version %d (%s) is active\n", r.Version, r.Hash)
+		fmt.Fprintf(out, "version %d (%s) is active\n", r.Version, clean(r.Hash))
 		return nil
 	case "list":
 		c, err := newClient()
@@ -201,7 +208,7 @@ func policyCmd(sub string, args []string, out io.Writer) error {
 			if p.Active {
 				mark = " *"
 			}
-			fmt.Fprintf(w, "%d%s\t%s\t%s\t%s\n", p.Version, mark, p.Hash, when(p.CreatedMs), clean(p.Note))
+			fmt.Fprintf(w, "%d%s\t%s\t%s\t%s\n", p.Version, mark, clean(p.Hash), when(p.CreatedMs), clean(p.Note))
 		}
 		return w.Flush()
 	case "show":
@@ -221,8 +228,7 @@ func policyCmd(sub string, args []string, out io.Writer) error {
 		if err := json.Unmarshal(body, &p); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "# version %d (%s), %s %s\n%s", p.Version, p.Hash, when(p.CreatedMs), p.Note, p.Body)
-		return nil
+		return document(out, fmt.Sprintf("# version %d (%s), %s %s\n%s", p.Version, clean(p.Hash), when(p.CreatedMs), clean(p.Note), p.Body))
 	case "activate":
 		if len(args) != 1 {
 			return errors.New("usage: veilctl policy activate VERSION")
@@ -294,7 +300,7 @@ func planes(out io.Writer) error {
 		case !p.OK:
 			state = "REFUSED: " + clean(p.Error)
 		}
-		fmt.Fprintf(w, "%s\t%d\t%s\t%s\n", p.Name, p.Version, state, when(p.SeenMs))
+		fmt.Fprintf(w, "%s\t%d\t%s\t%s\n", clean(p.Name), p.Version, state, when(p.SeenMs))
 	}
 	return w.Flush()
 }
@@ -319,8 +325,7 @@ func audit(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_, err = out.Write(body)
-	return err
+	return document(out, string(body))
 }
 
 func dryrun(args []string, out io.Writer) error {
@@ -354,7 +359,7 @@ func dryrun(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "  MCP tool calls   %d: %d newly blocked, %d no longer blocked, %d cannot tell\n",
 		r.MCP.ToolCalls, r.MCP.NewlyBlocked, r.MCP.NoLongerBlocked, r.MCP.CannotTell)
 	for rule, n := range r.MCP.ByRule {
-		fmt.Fprintf(out, "      %d by %q\n", n, clean(rule))
+		fmt.Fprintf(out, "      %d by %s\n", n, quoted(rule))
 	}
 	if r.MCP.CannotTell > 0 {
 		fmt.Fprintln(out, "      (rules that read args need the calls' arguments: set [mcp] record_args = true)")
@@ -367,7 +372,7 @@ func dryrun(args []string, out io.Writer) error {
 	}
 	fmt.Fprintln(out, "\nnot replayed:")
 	for _, u := range r.Unchecked {
-		fmt.Fprintf(out, "  - %s\n", u)
+		fmt.Fprintf(out, "  - %s\n", clean(u))
 	}
 	return nil
 }

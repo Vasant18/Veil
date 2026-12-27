@@ -108,7 +108,7 @@ func TestAPageFromTheControlPlaneIsCleanedForTheTerminal(t *testing.T) {
 			t.Fatalf("U+%04X reached the terminal", r)
 		}
 	}
-	for _, want := range []string{"  | one\n", "  | ?", "  | two\n"} {
+	for _, want := range []string{"  | one\n", `  | \u0009\u001b[2J`, "  | two\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in %q", want, out)
 		}

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 **AgentShield**
 - A data plane can require a person for a call: `require_approval` on
@@ -12,6 +12,20 @@
   The text is stored sealed. The database gains its columns on first start.
 - `veilcp -seal-key` names the sealing key, by default the issuer key's path
   with `.seal`. Back it up with the other keys.
+
+**veilctl**
+- `approvals` shows a short request's arguments in marked rows of at most 80
+  columns, as it shows pages. Before, a long value could wrap into what looked
+  like a line of `veilctl`'s own, such as the hash.
+- Invisible and control characters from an agent or the control plane are shown
+  as `\uXXXX` escapes in every command, not as `?` or as they were.
+- Server fields that were printed without cleaning (status, decision, step,
+  hash, plane name, policy note, dry run notes) can no longer start a line.
+- No output is left for the terminal to wrap. `decisions list` puts a record's
+  words under it, in marked rows, when they do not fit beside it.
+- `audit`, `authz show` and `policy show` are marked on a terminal and keep
+  their lines when saved or piped.
+- `agent token` refuses a token that holds characters no token has.
 
 ## 0.1.1
 

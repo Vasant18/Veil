@@ -181,7 +181,7 @@ func issuerPin(c *client, args []string, out io.Writer) error {
 	if *confirm == "" {
 		fmt.Fprintln(out, "The control plane serves these issuer keys:")
 		for _, fp := range order {
-			fmt.Fprintf(out, "  %s  %s\n", clean(prints[fp].KID), grouped(fp))
+			whole(out, fmt.Sprintf("  %s  %s", clean(prints[fp].KID), grouped(fp)))
 		}
 		fmt.Fprintln(out, "Compare the fingerprints with a record the control plane cannot change, then trust them with:")
 		fmt.Fprintln(out, "  veilctl issuer pin -confirm FINGERPRINT[,FINGERPRINT...]")

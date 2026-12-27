@@ -367,9 +367,19 @@ $ veilctl approve <id> -sha256 <hash>
 - **What it cannot show** is still refused: a secret under a secret-like name,
   text over 1 MiB, or a control plane with no sealing key.
 
-`veilctl` prints a page in rows of at most 80 columns, each starting with `|`
-for a new line or `>` for more of the same one, so none of the agent's words can
-pass for what `veilctl` says.
+`veilctl` prints a request's arguments, short or paged, in rows of at most 80
+columns, each starting with `|` for a new line or `>` for more of the same one.
+Anything else it prints that would not fit is broken the same way, so the
+terminal never wraps a line, and none of the agent's words can pass for what
+`veilctl` says. Every character a person could not see, or that would act on the
+terminal, is shown as its `\uXXXX` escape (two of them outside the basic plane),
+by the same rule as the pages. `veilctl audit`, `authz show` and `policy show`
+are marked this way on a terminal. Saved or piped they keep their own lines, so
+they can be used again, with the escapes still written out; a policy that holds
+such a character outside the basic plane has to be corrected before it is pushed
+again, since TOML has no surrogate pairs. The lines that are there to be copied
+(a token, a key's fingerprint, the `approve` command after the last page) are
+not broken.
 
 ### Decision log (`controlplane/decisions`)
 
