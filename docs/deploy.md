@@ -29,17 +29,17 @@ lists them all. Built with Rust 1.89 and Go 1.27.4. Windows is not built.
 
 ```sh
 shasum -a 256 -c SHA256SUMS --ignore-missing
-tar -xzf veil-v0.1.1-linux-amd64.tar.gz
-tar -xzf veil-controlplane-v0.1.1-linux-amd64.tar.gz
-sudo install veil-v0.1.1-linux-amd64/veil \
-  veil-controlplane-v0.1.1-linux-amd64/veilcp veil-controlplane-v0.1.1-linux-amd64/veilctl /usr/local/bin/
+tar -xzf veil-v0.1.2-linux-amd64.tar.gz
+tar -xzf veil-controlplane-v0.1.2-linux-amd64.tar.gz
+sudo install veil-v0.1.2-linux-amd64/veil \
+  veil-controlplane-v0.1.2-linux-amd64/veilcp veil-controlplane-v0.1.2-linux-amd64/veilctl /usr/local/bin/
 veil --version && veilcp --version && veilctl --version
 ```
 
 The data plane alone is enough to try VEIL on one machine; the control plane
 tarball is for a team.
 
-**Docker.** `make docker` builds `veil:0.1.1` (65 MB) and `veilcp:0.1.1` (61 MB,
+**Docker.** `make docker` builds `veil:0.1.2` (65 MB) and `veilcp:0.1.2` (61 MB,
 with `veilctl` inside). Both run as a non-root user on a distroless base.
 `docker-compose.yml` is a working example of the two together:
 

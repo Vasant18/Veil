@@ -26,6 +26,9 @@
 - `audit`, `authz show` and `policy show` are marked on a terminal and keep
   their lines when saved or piped.
 - `agent token` refuses a token that holds characters no token has.
+- The approval view and every command escape printable characters that draw
+  nothing (braille blank, tag characters, variation selectors and the like),
+  not only a short list of known ones.
 
 ## 0.1.1
 

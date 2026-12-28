@@ -313,7 +313,7 @@ for it, the streaming numbers and the fuzzers.
 
 ## Status and support
 
-Version 0.1.1, an early release. Report a problem on GitHub, and a vulnerability
+Version 0.1.2, an early release. Report a problem on GitHub, and a vulnerability
 privately ([SECURITY.md](SECURITY.md)). [CHANGELOG.md](CHANGELOG.md),
 [CONTRIBUTING.md](CONTRIBUTING.md), [RUNNING.md](RUNNING.md) (every port the
 scripts use). [`learn/`](learn) is the whole idea in one file. MIT.

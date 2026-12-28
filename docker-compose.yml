@@ -19,7 +19,7 @@ services:
       context: .
       target: veilcp
       args:
-        VERSION: ${VEIL_VERSION:-0.1.1}
+        VERSION: ${VEIL_VERSION:-0.1.2}
     command:
       - -listen=0.0.0.0:8790
       - -db=/data/veilcp.db

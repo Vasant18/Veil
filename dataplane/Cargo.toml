@@ -1,6 +1,6 @@
 [package]
 name = "veil"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "VEIL Shield data plane: an inline firewall for agent traffic to model APIs"
 license = "MIT"

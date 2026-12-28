@@ -10,17 +10,17 @@
 # VERSION, COMMIT and DATE are stamped into every binary (--version).
 #
 # `make dist` makes eight tarballs, named <name>-v<VERSION>-<os>-<arch>.tar.gz:
-#   veil-v0.1.1-darwin-arm64.tar.gz    veil-controlplane-v0.1.1-darwin-arm64.tar.gz
-#   veil-v0.1.1-darwin-amd64.tar.gz    veil-controlplane-v0.1.1-darwin-amd64.tar.gz
-#   veil-v0.1.1-linux-arm64.tar.gz     veil-controlplane-v0.1.1-linux-arm64.tar.gz
-#   veil-v0.1.1-linux-amd64.tar.gz     veil-controlplane-v0.1.1-linux-amd64.tar.gz
+#   veil-v0.1.2-darwin-arm64.tar.gz    veil-controlplane-v0.1.2-darwin-arm64.tar.gz
+#   veil-v0.1.2-darwin-amd64.tar.gz    veil-controlplane-v0.1.2-darwin-amd64.tar.gz
+#   veil-v0.1.2-linux-arm64.tar.gz     veil-controlplane-v0.1.2-linux-arm64.tar.gz
+#   veil-v0.1.2-linux-amd64.tar.gz     veil-controlplane-v0.1.2-linux-amd64.tar.gz
 # The veil tarball holds the data plane; the veil-controlplane tarball holds veilcp
 # and veilctl. Run it on an Apple-silicon Mac with Rust (the x86_64-apple-darwin
 # target is added for you), Go and Docker. The linux/amd64 data plane builds in Docker
 # under emulation, which is slow; `make dist-veil-linux-amd64` does just that one, and
 # `make pack` then packs whatever is in dist/stage.
 
-VERSION ?= 0.1.1
+VERSION ?= 0.1.2
 COMMIT  ?= $(shell git rev-parse --short=9 HEAD 2>/dev/null || echo dev)
 DATE    ?= $(shell date -u +%Y-%m-%d)
 LDFLAGS  = -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
