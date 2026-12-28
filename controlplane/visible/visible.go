@@ -14,7 +14,9 @@ import (
 // direction characters, spaces other than the plain one, private-use and
 // unassigned code points, variation selectors and fillers.
 func Unseen(r rune) bool {
-	return !unicode.IsPrint(r) || unicode.In(r, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point)
+	// the last two are printable but draw nothing: braille blank, null notehead
+	return !unicode.IsPrint(r) || r == 0x2800 || r == 0x1d159 ||
+		unicode.In(r, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point)
 }
 
 // WriteRune writes r, or if it is unseen its \uXXXX escape: two of them for a
