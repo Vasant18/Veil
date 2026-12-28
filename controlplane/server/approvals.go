@@ -14,11 +14,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/Vasant18/veil/controlplane/agents"
 	"github.com/Vasant18/veil/controlplane/authz"
 	"github.com/Vasant18/veil/controlplane/store"
+	"github.com/Vasant18/veil/controlplane/visible"
 )
 
 type approverKey struct{}
@@ -310,10 +310,10 @@ func hideSecrets(raw []byte) (any, []string) {
 func escapeText(s string) string {
 	var b strings.Builder
 	for _, r := range s {
-		switch {
-		case unicode.IsControl(r) && r > 0x7e, r >= 0x200b && r <= 0x200f, r >= 0x202a && r <= 0x202e, r >= 0x2060 && r <= 0x2069, r == 0xfeff, r == 0x061c:
-			fmt.Fprintf(&b, "\\u%04x", r)
-		default:
+		// below 0x7f are JSON's own characters; the encoder escaped the rest of them
+		if r > 0x7e && visible.Unseen(r) {
+			visible.WriteRune(&b, r)
+		} else {
 			b.WriteRune(r)
 		}
 	}
