@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/Vasant18/veil/controlplane/agents"
 	"github.com/Vasant18/veil/controlplane/token"
+	"github.com/Vasant18/veil/controlplane/visible"
 )
 
 // The step of the decision order that made a decision.
@@ -212,16 +212,10 @@ func (p *Policy) noRole(a *agents.Agent, call string) string {
 	return fmt.Sprintf("no role of %s (%s) allows %s", a.Name, strings.Join(defined, ", "), call)
 }
 
-// Clean drops control characters from text a caller supplied before it goes
-// into a reason that an agent, a log or a terminal will show.
-func Clean(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, s)
-}
+// Clean writes out every character a person cannot see in text a caller
+// supplied, before it goes into a reason that an agent, a log or a terminal
+// will show.
+func Clean(s string) string { return visible.Escape(s, "") }
 
 func scopesInclude(scopes []string, server, tool string) bool {
 	for _, s := range scopes {

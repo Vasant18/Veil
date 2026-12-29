@@ -231,7 +231,7 @@ impl Proxy {
                 rec.note = Some(f.msg.clone());
                 rec.duration_ms = start.elapsed().as_millis() as u64;
                 self.audit.log(rec);
-                eprintln!("veil: {}: {}", f.status, f.msg);
+                eprintln!("veil: {}: {}", f.status, crate::visible::escape(&f.msg));
                 // Shaped so both the Anthropic and the OpenAI SDKs can read it.
                 let kind = match f.action {
                     Some(Action::Limited) => "veil_rate_limited",
@@ -381,7 +381,7 @@ impl Proxy {
                     eprintln!(
                         "veil: {} {}: {}",
                         if monitor { "would redact" } else { "redacted" },
-                        rec.path,
+                        crate::visible::escape(&rec.path),
                         kinds.join(", ")
                     );
                 }
@@ -403,7 +403,11 @@ impl Proxy {
             }
             // VEIL could not check it, and is set to let that through.
             Err(inspect::Refusal(msg)) if fail_open => {
-                eprintln!("veil: unchecked {}: {msg}", rec.path);
+                eprintln!(
+                    "veil: unchecked {}: {}",
+                    crate::visible::escape(&rec.path),
+                    crate::visible::escape(&msg)
+                );
                 rec.action = Action::Unchecked;
                 rec.note = Some(msg);
                 raw
@@ -898,7 +902,7 @@ fn json_response(status: StatusCode, body: Bytes) -> Response<Body> {
 
 /// rpc_fail answers an MCP client itself, logs why, and says so on stderr.
 fn rpc_fail(guard: &Guard, status: StatusCode, id: &Value, msg: String) -> Response<Body> {
-    eprintln!("veil mcp: {status}: {msg}");
+    eprintln!("veil mcp: {status}: {}", crate::visible::escape(&msg));
     guard.failed("to_agent", "", msg.clone());
     let body = serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": format!("veil: {msg}")}});
     json_response(status, Bytes::from(body.to_string()))

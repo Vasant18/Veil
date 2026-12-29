@@ -17,6 +17,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -30,6 +31,7 @@ import (
 	"github.com/Vasant18/veil/controlplane/server"
 	"github.com/Vasant18/veil/controlplane/store"
 	"github.com/Vasant18/veil/controlplane/token"
+	"github.com/Vasant18/veil/controlplane/visible"
 )
 
 func main() {
@@ -49,8 +51,7 @@ func main() {
 		fmt.Println(versionLine())
 		return
 	}
-	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
-	log.SetPrefix("veilcp: ")
+	logTo(os.Stderr)
 
 	// From the environment, not flags: a flag shows in every process list.
 	st, err := store.Open(*db)
@@ -179,4 +180,12 @@ func readTokens(path, what string) (map[string]string, error) {
 		planes[fields[0]] = fields[1]
 	}
 	return planes, nil
+}
+
+// logTo sends the log to w, a line at a time, with what a person cannot see
+// written out: a log line can hold text an agent or a client chose.
+func logTo(w io.Writer) {
+	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
+	log.SetPrefix("veilcp: ")
+	log.SetOutput(visible.LogWriter(w))
 }

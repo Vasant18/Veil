@@ -274,7 +274,10 @@ fn refusal(status: StatusCode, body: &[u8]) -> String {
         .ok()
         .and_then(|v| v["error"].as_str().map(str::to_string))
         .unwrap_or_else(|| String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned());
-    format!("the control plane said {status}: {msg}")
+    format!(
+        "the control plane said {status}: {}",
+        crate::visible::escape(&msg)
+    )
 }
 
 fn url_escape(s: &str) -> String {
@@ -439,8 +442,10 @@ pub async fn follow(
             }
             Err(e) => {
                 eprintln!(
-                    "veil: control: refused policy {} ({}): {e}; the one in force stays",
-                    pushed.version, pushed.hash
+                    "veil: control: refused policy {} ({}): {}; the one in force stays",
+                    pushed.version,
+                    pushed.hash,
+                    crate::visible::escape(&e)
                 );
                 Some(e)
             }
@@ -509,5 +514,23 @@ pub async fn ship(client: std::sync::Arc<ControlClient>, mut lines: mpsc::Receiv
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_control_plane_says_is_written_out() {
+        let json =
+            serde_json::json!({"error": "bad \u{2800}policy\r\u{202e}\u{1b}[2J"}).to_string();
+        let msg = refusal(StatusCode::BAD_REQUEST, json.as_bytes());
+        assert_eq!(
+            msg,
+            "the control plane said 400 Bad Request: bad \\u{2800}policy\\u{000d}\\u{202e}\\u{001b}[2J"
+        );
+        let plain = refusal(StatusCode::BAD_GATEWAY, "x\u{85}y".as_bytes());
+        assert!(plain.ends_with("x\\u{0085}y"), "{plain}");
     }
 }

@@ -711,3 +711,19 @@ func FuzzDecide(f *testing.F) {
 		}
 	})
 }
+
+func TestCleanWritesOutEveryUnseenCharacter(t *testing.T) {
+	for _, r := range []rune{
+		0, 0x1b, '\r', 0x7f, 0x85, 0xa0, 0x2028, 0x2029, 0xfeff,
+		0x200b, 0x200f, 0x202a, 0x202e, 0x2066, 0x2069,
+		0x2800, 0x1d159, 0x3164, 0xfe0f, 0xe0041, 0xe000, 0x378,
+	} {
+		out := Clean("a" + string(r) + "b")
+		if !strings.HasPrefix(out, `a\u`) || !strings.HasSuffix(out, "b") {
+			t.Errorf("U+%04X: %q", r, out)
+		}
+	}
+	if got := Clean("fs:read\u00e9\u65e5"); got != "fs:read\u00e9\u65e5" {
+		t.Errorf("Clean changed what is visible: %q", got)
+	}
+}

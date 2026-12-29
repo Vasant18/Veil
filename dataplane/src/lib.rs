@@ -20,6 +20,7 @@ pub mod proxy;
 pub mod rewrite;
 pub mod rules;
 pub mod shield;
+pub mod visible;
 
 #[cfg(test)]
 mod fuzz;

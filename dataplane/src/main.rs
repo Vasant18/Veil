@@ -29,6 +29,7 @@ use veil::mcp::Guard;
 use veil::pins::Pins;
 use veil::proxy::{self, Proxy};
 use veil::shield::{ControlAuthorizer, Identity, Shield};
+use veil::visible;
 
 #[derive(Parser)]
 #[command(
@@ -473,19 +474,8 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
                 Err(e) => return fail(format!("pins: {e}")),
             };
             println!("pins: {}", pins.path().display());
-            for (server, tools) in &file.servers {
-                if name.as_ref().is_some_and(|n| n != server) {
-                    continue;
-                }
-                println!("{server}");
-                for (tool, pin) in tools {
-                    let state = match (&pin.pending, pin.hash.is_empty()) {
-                        (Some(_), true) => "new, waiting for approval",
-                        (Some(_), false) => "CHANGED, waiting for approval",
-                        _ => "pinned",
-                    };
-                    println!("  {tool:<32} {state}");
-                }
+            for line in pin_lines(&file, name.as_deref()) {
+                println!("{line}");
             }
             ExitCode::SUCCESS
         }
@@ -511,7 +501,13 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
             }
             for t in tools {
                 match pins.approve(&name, &t) {
-                    Ok(true) => println!("approved {name} {t}"),
+                    Ok(true) => {
+                        println!(
+                            "approved {} {}",
+                            visible::escape(&name),
+                            visible::escape(&t)
+                        )
+                    }
                     Ok(false) => return fail(format!("{name} {t} does not wait for approval")),
                     Err(e) => return fail(format!("pins: {e}")),
                 }
@@ -519,6 +515,27 @@ async fn mcp(cmd: McpCmd, cfg: Config, text: &str, monitor: bool) -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+/// pin_lines is what `veil mcp pins` lists: server and tool names come from MCP
+/// servers, so they are written out.
+fn pin_lines(file: &veil::pins::PinFile, only: Option<&str>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (server, tools) in &file.servers {
+        if only.is_some_and(|n| n != server) {
+            continue;
+        }
+        lines.push(visible::escape(server));
+        for (tool, pin) in tools {
+            let state = match (&pin.pending, pin.hash.is_empty()) {
+                (Some(_), true) => "new, waiting for approval",
+                (Some(_), false) => "CHANGED, waiting for approval",
+                _ => "pinned",
+            };
+            lines.push(format!("  {:<32} {state}", visible::escape(tool)));
+        }
+    }
+    lines
 }
 
 fn classify(
@@ -554,11 +571,12 @@ fn classify(
         for t in texts {
             match c.score(&t) {
                 Ok(s) => println!(
-                    "{:.4}{}\t{t}",
+                    "{:.4}{}\t{}",
                     s.p,
-                    if s.partial { " (partial)" } else { "" }
+                    if s.partial { " (partial)" } else { "" },
+                    visible::escape(&t)
                 ),
-                Err(e) => println!("error\t{t}\t{e}"),
+                Err(e) => println!("error\t{}\t{e}", visible::escape(&t)),
             }
         }
         return ExitCode::SUCCESS;
@@ -627,12 +645,14 @@ fn classify(
     }
     if show > 0 {
         let one_line = |t: &str| {
-            t.split_whitespace()
+            let one = t
+                .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
                 .chars()
                 .take(220)
-                .collect::<String>()
+                .collect::<String>();
+            visible::escape(&one)
         };
         seen.sort_by(|a, b| b.0.total_cmp(&a.0));
         println!("\nbenign texts scored highest:");
@@ -693,6 +713,37 @@ async fn shutdown() {
 }
 
 fn fail(msg: String) -> ExitCode {
-    eprintln!("veil: {msg}");
+    eprintln!("veil: {}", visible::escape(&msg));
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veil::pins::{Pin, PinFile};
+
+    #[test]
+    fn pin_names_from_a_server_are_written_out() {
+        let mut file = PinFile::default();
+        let tools = file
+            .servers
+            .entry("fs\u{202e}\u{2800}x".into())
+            .or_default();
+        tools.insert(
+            "read\r\u{1b}[2Jfile\u{200b}".into(),
+            Pin {
+                pending: Some("h".into()),
+                ..Pin::default()
+            },
+        );
+        let lines = pin_lines(&file, None);
+        assert_eq!(lines[0], "fs\\u{202e}\\u{2800}x");
+        assert!(
+            lines[1].starts_with("  read\\u{000d}\\u{001b}[2Jfile\\u{200b} "),
+            "{:?}",
+            lines[1]
+        );
+        assert!(lines[1].ends_with("new, waiting for approval"));
+        assert!(pin_lines(&file, Some("other")).is_empty());
+    }
 }

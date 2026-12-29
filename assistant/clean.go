@@ -3,17 +3,17 @@ package assistant
 import (
 	"io"
 	"strings"
-	"unicode"
 	"unicode/utf8"
+
+	"github.com/Vasant18/veil/controlplane/visible"
 )
 
-func unsafe(r rune) bool {
-	return unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)
-}
+func unsafe(r rune) bool { return visible.Unseen(r) }
 
 // Clean makes one line of text from a model or a control plane safe for a
 // terminal: no control character (C0, C1, escape sequences), no bidirectional
-// override or other invisible format character, no line separator.
+// override or other invisible format character, no line separator, and no
+// character that is printable but draws nothing.
 func Clean(s string) string {
 	return strings.Map(func(r rune) rune {
 		if unsafe(r) {

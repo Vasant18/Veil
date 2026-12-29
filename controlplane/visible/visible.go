@@ -5,6 +5,7 @@ package visible
 
 import (
 	"fmt"
+	"io"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -44,4 +45,19 @@ func Escape(s, keep string) string {
 		}
 	}
 	return b.String()
+}
+
+// LogWriter makes w safe for log lines: each write is one line, so an unseen
+// character, a line break inside it included, is written out and only the
+// final newline stays.
+func LogWriter(w io.Writer) io.Writer { return logWriter{w} }
+
+type logWriter struct{ w io.Writer }
+
+func (l logWriter) Write(p []byte) (int, error) {
+	line := strings.TrimSuffix(string(p), "\n")
+	if _, err := io.WriteString(l.w, Escape(line, "")+"\n"); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
