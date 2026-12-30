@@ -67,11 +67,15 @@ dist-go:
 	  (cd controlplane && CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags "$(LDFLAGS)" -o ../$$d/veilctl ./cmd/veilctl) || exit 1; \
 	done
 
+# Paths on the build machine stay out of the released binaries.
+RUST_REMAP = --remap-path-prefix=$(or $(CARGO_HOME),$(HOME)/.cargo)=/cargo --remap-path-prefix=$(HOME)/.rustup=/rustup --remap-path-prefix=$(CURDIR)=/veil
+
 # The data plane for macOS, cross-compiled by Rust. The Apple SDK is needed, so run
 # these on a Mac.
 dist-veil-darwin-arm64 dist-veil-darwin-amd64: dist-veil-darwin-%:
 	rustup target add $(DARWIN_TRIPLE_$*)
-	cargo build --release -p veil --target $(DARWIN_TRIPLE_$*)
+	RUSTFLAGS="$(RUSTFLAGS) $(RUST_REMAP)" CFLAGS="$(CFLAGS) -ffile-prefix-map=$(HOME)=/build" \
+	  cargo build --release -p veil --target $(DARWIN_TRIPLE_$*)
 	mkdir -p dist/stage/darwin-$*
 	cp target/$(DARWIN_TRIPLE_$*)/release/veil dist/stage/darwin-$*/veil
 
@@ -83,6 +87,9 @@ dist-veil-linux-arm64 dist-veil-linux-amd64: dist-veil-linux-%:
 	  --output type=local,dest=dist/stage/_veil-linux-$* .
 	mkdir -p dist/stage/linux-$*
 	cp dist/stage/_veil-linux-$*/veil dist/stage/linux-$*/veil
+
+# Archives name root as the owner, not the account that built them.
+TAR_OWNER := $(shell tar --version 2>/dev/null | grep -q GNU && echo --owner=root:0 --group=root:0 || echo --uid 0 --gid 0 --uname root --gname root --no-xattrs --no-mac-metadata)
 
 # Two tarballs a platform: the data plane, and the control plane with veilctl. Each
 # holds the licence, the README, the changelog and the examples (not the demo).
@@ -96,7 +103,7 @@ pack:
 	    if [ $$what = veil ]; then cp $$d/veil dist/pack/$$out/ || exit 1; \
 	    else cp $$d/veilcp $$d/veilctl dist/pack/$$out/ || exit 1; fi; \
 	    cp LICENSE README.md CHANGELOG.md dist/pack/$$out/ && cp examples/*.toml examples/*.txt dist/pack/$$out/examples/; \
-	    tar -C dist/pack -czf dist/$$out.tar.gz $$out || exit 1; \
+	    COPYFILE_DISABLE=1 tar $(TAR_OWNER) -C dist/pack -czf dist/$$out.tar.gz $$out || exit 1; \
 	  done; \
 	done
 
